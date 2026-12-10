@@ -49,7 +49,7 @@ NS = {
 }
 
 MAX_PLAN_WIDTH_EMU = 6120765  # ~6.69 inches (matches Finished Template)
-MAX_PLAN_HEIGHT_EMU = 3650000  # ~3.99 inches per image
+MAX_PLAN_HEIGHT_EMU = 4500000  # ~4.92 inches per regional image (matches Finished Template 4:3 close-up crops)
 ARROW_CX_EMU = 380000  # ~0.42 in
 ARROW_CY_EMU = 210000  # ~0.23 in
 TIP_GAP_EMU = 35000  # slight gap so arrowhead points right at the label without covering it

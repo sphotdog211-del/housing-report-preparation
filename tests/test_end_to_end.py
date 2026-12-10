@@ -1093,3 +1093,81 @@ def test_two_phase_ocr_early_stop_overview_order_and_prefix_abbrev(tmp_path: Pat
     res2 = pdf_plan.extract_location_plans([tsp00, tsp01, tsp02], ["KNM-T0201", "KNM-T0202"])
     assert ocr_order == []  # Zero OCR calls needed!
     assert set(res2.matched_trees) == {"KNM-T0201", "KNM-T0202"}
+
+
+def test_regional_closeup_splitting_and_incremental_region_ocr_cache(tmp_path: Path, monkeypatch):
+    """Verify distant trees split into multiple close-up regional crops and regional OCR stops mid-page & caches per-tile."""
+    import pymupdf
+    import pdf_plan
+
+    page_rect = pymupdf.Rect(0, 0, 1191, 842)
+    # 1. Realistic 9pt-padded SHX/OCR rects across 3 zones (previously merged Zone 1 + Zone 2 into a 49%-wide map!)
+    co_like_items = [
+        ("CO-T0240", pymupdf.Rect(351, 259, 373, 268)),
+        ("CO-T0247", pymupdf.Rect(423, 260, 445, 269)),
+        ("CO-T0006", pymupdf.Rect(497, 181, 519, 190)),
+        ("CO-T0021", pymupdf.Rect(714, 372, 736, 381)),  # ~290pt away -> MUST split into its own close-up!
+        ("CO-T0241", pymupdf.Rect(1072, 191, 1094, 200)),
+        ("CO-T0234", pymupdf.Rect(1077, 206, 1099, 215)),
+    ]
+    clusters = pdf_plan._cluster_points(co_like_items, page_rect)
+    assert len(clusters) == 3
+    for cl in clusters:
+        crop = pdf_plan._compute_crop_rect(cl, page_rect)
+        # Every regional crop must cover <= 26% of page width so Tree IDs stay large & sharp in Word
+        assert crop.width <= page_rect.width * 0.26, f"Regional crop too wide: {crop.width:.1f}pt"
+
+    # Also verify 2 isolated trees 220pt apart (even within 200pt x-span diagonally) split instead of bridging empty blocks
+    pair_apart = [
+        ("STA-T0004", pymupdf.Rect(200, 200, 222, 209)),
+        ("STA-T0048", pymupdf.Rect(365, 345, 387, 354)),  # hypot(165, 145) = 220pt > max_gap_dist
+    ]
+    assert len(pdf_plan._cluster_points(pair_apart, page_rect)) == 2
+
+    # 2. Verify main-map-first tile ordering puts center (1, 1) first and bottom-right title block (2, 3) last
+    order_4x3 = pdf_plan._ordered_tile_coords(3, 4)
+    assert order_4x3[0] == (1, 1)
+    assert order_4x3[-1] == (2, 3)
+
+    # 3. Verify mid-page regional early stop + incremental per-region cache resumption
+    pdf_plan.set_ocr_cache_dir(tmp_path / "ocr_cache")
+    try:
+        map_pdf = tmp_path / "STA_Plan_01.pdf"
+        doc = pymupdf.open()
+        pg = doc.new_page(width=1191, height=842)
+        # Draw dark strokes in center region (1, 1) and upper-left region (0, 0) so blank-tile skip doesn't skip them
+        pg.draw_rect(pymupdf.Rect(450, 380, 480, 400), color=(0, 0, 0), fill=(0, 0, 0))
+        pg.draw_rect(pymupdf.Rect(80, 80, 110, 100), color=(0, 0, 0), fill=(0, 0, 0))
+        doc.save(map_pdf)
+        doc.close()
+
+        invoked_count = {"n": 0}
+
+        def fake_invoke(_engine, arr):
+            invoked_count["n"] += 1
+            # First non-blank region visited is center (1, 1); second is upper-left (0, 0)
+            if invoked_count["n"] == 1:
+                return [([[100, 100], [195, 100], [195, 138], [100, 138]], "STA-T0004", 0.96)]
+            return [([[60, 60], [155, 60], [155, 98], [60, 98]], "STA-T0099", 0.95)]
+
+        monkeypatch.setattr(pdf_plan, "_is_rapidocr_available", lambda: True)
+        monkeypatch.setattr(pdf_plan, "_get_rapidocr", lambda: object())
+        monkeypatch.setattr(pdf_plan, "_invoke_rapidocr", fake_invoke)
+
+        # Query 1: STA-T0004 lies in center region (1, 1) -> stops after 1 neural call!
+        r1 = pdf_plan.extract_location_plans([map_pdf], ["STA-T0004"])
+        assert r1.matched_trees == ["STA-T0004"]
+        assert invoked_count["n"] == 1
+
+        # Query 2: Repeat STA-T0004 -> served from partial region cache with 0 neural calls!
+        r2 = pdf_plan.extract_location_plans([map_pdf], ["STA-T0004"])
+        assert r2.matched_trees == ["STA-T0004"]
+        assert invoked_count["n"] == 1
+
+        # Query 3: Query STA-T0099 in upper-left region (0, 0) -> skips cached (1, 1) and scans only remaining non-blank region!
+        r3 = pdf_plan.extract_location_plans([map_pdf], ["STA-T0099"])
+        assert r3.matched_trees == ["STA-T0099"]
+        assert invoked_count["n"] == 2
+    finally:
+        pdf_plan.set_ocr_cache_dir(None)
+

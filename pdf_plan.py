@@ -517,6 +517,36 @@ def _merge_dedup_labels(
     return merged
 
 
+def _ordered_tile_coords(rows: int, cols: int) -> list[tuple[int, int]]:
+    """Order regional tiles from central Main Map outward, scanning rightmost Title-Block/Key-Plan strip last."""
+    is_landscape = cols >= rows
+    center_r = (rows - 1) / 2.0
+    center_c = (cols - 2) / 2.0 if (is_landscape and cols >= 4) else (cols - 1) / 2.0
+    coords = [(r, c) for r in range(rows) for c in range(cols)]
+    coords.sort(
+        key=lambda rc: (
+            1 if (is_landscape and cols >= 4 and rc[1] == cols - 1) else 0,
+            round(abs(rc[0] - center_r) + abs(rc[1] - center_c) * 0.85, 4),
+            rc[0],
+            rc[1],
+        )
+    )
+    return coords
+
+
+def _all_targets_found_on_main_map(
+    targets: list[str] | None,
+    labels: list[tuple[str, pymupdf.Rect]],
+) -> bool:
+    """Return True when all non-empty targets match main-map-sized labels (ignoring tiny Key Plan inset boxes)."""
+    if not targets or not labels:
+        return False
+    main_labels = [(t, r) for t, r in labels if max(r.width, r.height) >= 9.5]
+    if not main_labels:
+        return False
+    return all(_match_tree_in_labels(tid, main_labels, allow_fuzzy_prefix=True) is not None for tid in targets)
+
+
 def _run_rapidocr_tiled_pass(
     page: pymupdf.Page,
     engine: Any,
@@ -526,8 +556,14 @@ def _run_rapidocr_tiled_pass(
     rows_land: int = 3,
     overlap: float = 0.10,
     tile_progress_cb: Callable[[int, int], None] | None = None,
+    tiles_out: dict[str, list[tuple[str, pymupdf.Rect]]] | None = None,
+    stop_targets: list[str] | None = None,
 ) -> list[tuple[str, pymupdf.Rect]]:
-    """Run tiled high-resolution RapidOCR across a CAD map page (default 4x3 = 12 tiles)."""
+    """Run regional high-resolution RapidOCR across a CAD map page (4x3 = 12 regions, main-map center first).
+
+    Supports incremental per-region caching (`tiles_out`) and region-level early stopping (`stop_targets`)
+    so pages stop scanning the moment all remaining target Tree IDs are located.
+    """
     if np is None:
         return []
     prect = page.rect
@@ -535,70 +571,101 @@ def _run_rapidocr_tiled_pass(
     cols = cols_land if prect.width >= prect.height else rows_land
     rows = rows_land if prect.width >= prect.height else cols_land
     total_tiles = rows * cols
+    tile_order = _ordered_tile_coords(rows, cols)
 
     tile_w = prect.width / cols
     tile_h = prect.height / rows
 
     found: list[tuple[str, pymupdf.Rect]] = []
     seen_boxes: list[tuple[str, float, float]] = []
-    tile_idx = 0
 
-    for r_i in range(rows):
-        for c_i in range(cols):
-            tile_idx += 1
-            if tile_progress_cb is not None:
-                try:
-                    tile_progress_cb(tile_idx, total_tiles)
-                except Exception:
-                    pass
+    def _absorb(items: list[tuple[str, pymupdf.Rect]]) -> None:
+        for norm_txt, rect in items:
+            cx = (rect.x0 + rect.x1) / 2.0
+            cy = (rect.y0 + rect.y1) / 2.0
+            dup = False
+            for stxt, scx, scy in seen_boxes:
+                if stxt == norm_txt and abs(cx - scx) < 12.0 and abs(cy - scy) < 12.0:
+                    dup = True
+                    break
+            if not dup:
+                seen_boxes.append((norm_txt, cx, cy))
+                found.append((norm_txt, rect))
 
-            x0 = max(prect.x0, prect.x0 + c_i * tile_w - tile_w * overlap)
-            y0 = max(prect.y0, prect.y0 + r_i * tile_h - tile_h * overlap)
-            x1 = min(prect.x1, prect.x0 + (c_i + 1) * tile_w + tile_w * overlap)
-            y1 = min(prect.y1, prect.y0 + (r_i + 1) * tile_h + tile_h * overlap)
-            clip = pymupdf.Rect(x0, y0, x1, y1)
+    # Seed with any regions already cached from earlier runs on this PDF
+    if tiles_out:
+        for r_i, c_i in tile_order:
+            cached_region = tiles_out.get(f"{r_i}_{c_i}")
+            if cached_region:
+                _absorb(cached_region)
+        if _all_targets_found_on_main_map(stop_targets, found) or len(tiles_out) >= total_tiles:
+            return found
 
-            pix = page.get_pixmap(clip=clip, matrix=pymupdf.Matrix(scale, scale), annots=False, alpha=False)
-            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    visited_count = len(tiles_out) if tiles_out is not None else 0
 
-            # Fast blank-tile skip (huge speedup when OCG tree-number layer is isolated)
-            if int(np.count_nonzero(arr < 235)) < 40:
-                continue
+    for r_i, c_i in tile_order:
+        tkey = f"{r_i}_{c_i}"
+        if tiles_out is not None and tkey in tiles_out:
+            continue
 
+        visited_count += 1
+        if tile_progress_cb is not None:
             try:
-                res = _invoke_rapidocr(engine, arr)
+                tile_progress_cb(visited_count, total_tiles)
             except Exception:
-                continue
-            if not res:
-                continue
+                pass
 
-            for box, raw_txt, score in res:
-                if score is not None and float(score) < 0.45:
-                    continue
-                norm_txt = _normalize_ocr_tree_token(str(raw_txt or "").strip())
-                if not SUFFIX_RE.search(norm_txt):
-                    continue
-                xs = [float(pt[0]) for pt in box]
-                ys = [float(pt[1]) for pt in box]
-                if not xs or not ys:
-                    continue
-                px0 = clip.x0 + min(xs) / scale
-                py0 = clip.y0 + min(ys) / scale
-                px1 = clip.x0 + max(xs) / scale
-                py1 = clip.y0 + max(ys) / scale
-                if px1 <= px0 or py1 <= py0:
-                    continue
-                cx = (px0 + px1) / 2.0
-                cy = (py0 + py1) / 2.0
+        x0 = max(prect.x0, prect.x0 + c_i * tile_w - tile_w * overlap)
+        y0 = max(prect.y0, prect.y0 + r_i * tile_h - tile_h * overlap)
+        x1 = min(prect.x1, prect.x0 + (c_i + 1) * tile_w + tile_w * overlap)
+        y1 = min(prect.y1, prect.y0 + (r_i + 1) * tile_h + tile_h * overlap)
+        clip = pymupdf.Rect(x0, y0, x1, y1)
 
-                dup = False
-                for stxt, scx, scy in seen_boxes:
-                    if stxt == norm_txt and abs(cx - scx) < 12.0 and abs(cy - scy) < 12.0:
-                        dup = True
-                        break
-                if not dup:
-                    seen_boxes.append((norm_txt, cx, cy))
-                    found.append((norm_txt, pymupdf.Rect(px0, py0, px1, py1)))
+        pix = page.get_pixmap(clip=clip, matrix=pymupdf.Matrix(scale, scale), annots=False, alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+
+        # Fast blank-region skip (<1ms when OCG tree-number layer is isolated)
+        if int(np.count_nonzero(arr < 235)) < 40:
+            if tiles_out is not None:
+                tiles_out[tkey] = []
+            continue
+
+        try:
+            res = _invoke_rapidocr(engine, arr)
+        except Exception:
+            continue
+        if not res:
+            if tiles_out is not None:
+                tiles_out[tkey] = []
+            continue
+
+        region_items: list[tuple[str, pymupdf.Rect]] = []
+        for box, raw_txt, score in res:
+            if score is not None and float(score) < 0.45:
+                continue
+            norm_txt = _normalize_ocr_tree_token(str(raw_txt or "").strip())
+            if not SUFFIX_RE.search(norm_txt):
+                continue
+            xs = [float(pt[0]) for pt in box]
+            ys = [float(pt[1]) for pt in box]
+            if not xs or not ys:
+                continue
+            px0 = clip.x0 + min(xs) / scale
+            py0 = clip.y0 + min(ys) / scale
+            px1 = clip.x0 + max(xs) / scale
+            py1 = clip.y0 + max(ys) / scale
+            if px1 <= px0 or py1 <= py0:
+                continue
+            region_items.append((norm_txt, pymupdf.Rect(px0, py0, px1, py1)))
+
+        if tiles_out is not None:
+            tiles_out[tkey] = region_items
+        _absorb(region_items)
+
+        # Region-level early stop: stop scanning remaining regions once all target trees are located!
+        if _all_targets_found_on_main_map(stop_targets, found):
+            break
+
     return found
 
 
@@ -609,14 +676,16 @@ def _run_tiled_ocr_pass(
     *,
     mode: str,
     tile_progress_cb: Callable[[int, int], None] | None = None,
+    stop_targets: list[str] | None = None,
 ) -> list[tuple[str, pymupdf.Rect]]:
-    """Tesseract CLI tiled OCR fallback pass."""
+    """Tesseract CLI regional OCR fallback pass (main-map center first, with region-level early stop)."""
     prect = page.rect
     # Render at high resolution so tiny CAD tree labels (~6-9pt) become ~25-40px tall
     scale = min(max(4800.0 / max(prect.width, prect.height, 1.0), 3.0), 5.0)
     cols = 4 if prect.width >= prect.height else 3
     rows = 3 if prect.width >= prect.height else 4
     total_tiles = rows * cols
+    tile_order = _ordered_tile_coords(rows, cols)
     overlap = 0.10
 
     tile_w = prect.width / cols
@@ -626,61 +695,63 @@ def _run_tiled_ocr_pass(
     seen_boxes: list[tuple[str, float, float]] = []
     tile_idx = 0
 
-    for r_i in range(rows):
-        for c_i in range(cols):
-            tile_idx += 1
-            if tile_progress_cb is not None:
-                try:
-                    tile_progress_cb(tile_idx, total_tiles)
-                except Exception:
-                    pass
-
-            x0 = max(prect.x0, prect.x0 + c_i * tile_w - tile_w * overlap)
-            y0 = max(prect.y0, prect.y0 + r_i * tile_h - tile_h * overlap)
-            x1 = min(prect.x1, prect.x0 + (c_i + 1) * tile_w + tile_w * overlap)
-            y1 = min(prect.y1, prect.y0 + (r_i + 1) * tile_h + tile_h * overlap)
-            clip = pymupdf.Rect(x0, y0, x1, y1)
-
-            pix = page.get_pixmap(clip=clip, matrix=pymupdf.Matrix(scale, scale), annots=False, alpha=False)
-            img = _clean_cad_tile_image(pix, mode=mode)
-
+    for r_i, c_i in tile_order:
+        tile_idx += 1
+        if tile_progress_cb is not None:
             try:
-                data = _run_tesseract_tsv(img, cmd, off_path)
+                tile_progress_cb(tile_idx, total_tiles)
             except Exception:
+                pass
+
+        x0 = max(prect.x0, prect.x0 + c_i * tile_w - tile_w * overlap)
+        y0 = max(prect.y0, prect.y0 + r_i * tile_h - tile_h * overlap)
+        x1 = min(prect.x1, prect.x0 + (c_i + 1) * tile_w + tile_w * overlap)
+        y1 = min(prect.y1, prect.y0 + (r_i + 1) * tile_h + tile_h * overlap)
+        clip = pymupdf.Rect(x0, y0, x1, y1)
+
+        pix = page.get_pixmap(clip=clip, matrix=pymupdf.Matrix(scale, scale), annots=False, alpha=False)
+        img = _clean_cad_tile_image(pix, mode=mode)
+
+        try:
+            data = _run_tesseract_tsv(img, cmd, off_path)
+        except Exception:
+            continue
+
+        n = len(data.get("text", []))
+        for i in range(n):
+            raw_txt = (data["text"][i] or "").strip()
+            if not raw_txt:
+                continue
+            norm_txt = _normalize_ocr_tree_token(raw_txt)
+            if not SUFFIX_RE.search(norm_txt):
+                continue
+            left = float(data["left"][i])
+            top = float(data["top"][i])
+            w = float(data["width"][i])
+            h = float(data["height"][i])
+            if w <= 0 or h <= 0:
                 continue
 
-            n = len(data.get("text", []))
-            for i in range(n):
-                raw_txt = (data["text"][i] or "").strip()
-                if not raw_txt:
-                    continue
-                norm_txt = _normalize_ocr_tree_token(raw_txt)
-                if not SUFFIX_RE.search(norm_txt):
-                    continue
-                left = float(data["left"][i])
-                top = float(data["top"][i])
-                w = float(data["width"][i])
-                h = float(data["height"][i])
-                if w <= 0 or h <= 0:
-                    continue
+            # Map tile pixel coords back to PDF page points
+            px0 = clip.x0 + left / scale
+            py0 = clip.y0 + top / scale
+            px1 = clip.x0 + (left + w) / scale
+            py1 = clip.y0 + (top + h) / scale
+            cx = (px0 + px1) / 2.0
+            cy = (py0 + py1) / 2.0
 
-                # Map tile pixel coords back to PDF page points
-                px0 = clip.x0 + left / scale
-                py0 = clip.y0 + top / scale
-                px1 = clip.x0 + (left + w) / scale
-                py1 = clip.y0 + (top + h) / scale
-                cx = (px0 + px1) / 2.0
-                cy = (py0 + py1) / 2.0
+            # Deduplicate detections in overlapping tile margins
+            dup = False
+            for stxt, scx, scy in seen_boxes:
+                if stxt == norm_txt and abs(cx - scx) < 12.0 and abs(cy - scy) < 12.0:
+                    dup = True
+                    break
+            if not dup:
+                seen_boxes.append((norm_txt, cx, cy))
+                found.append((norm_txt, pymupdf.Rect(px0, py0, px1, py1)))
 
-                # Deduplicate detections in overlapping tile margins
-                dup = False
-                for stxt, scx, scy in seen_boxes:
-                    if stxt == norm_txt and abs(cx - scx) < 12.0 and abs(cy - scy) < 12.0:
-                        dup = True
-                        break
-                if not dup:
-                    seen_boxes.append((norm_txt, cx, cy))
-                    found.append((norm_txt, pymupdf.Rect(px0, py0, px1, py1)))
+        if _all_targets_found_on_main_map(stop_targets, found):
+            break
     return found
 
 
@@ -692,29 +763,51 @@ def _extract_page_labels_ocr(
     target_tree_ids: list[str] | None = None,
     tile_progress_cb: Callable[[int, int], None] | None = None,
 ) -> list[tuple[str, pymupdf.Rect]]:
-    """Run fast single-pass CAD-aware OCR (OCG layer isolation + RapidOCR, or Tesseract fallback).
+    """Run regional CAD-aware OCR (OCG layer isolation + RapidOCR, or Tesseract fallback).
 
-    Caches non-empty results persistently on disk keyed by file size, mtime, page, and engine.
-    Crucially avoids cascading into redundant full-page/zoom passes on multi-sheet estates when
-    OCG isolation already extracted the page's tree labels (cutting 75 tiles/page down to <= 12).
+    Uses incremental per-region disk caching + main-map-first region ordering + mid-page early stop:
+    as soon as the requested `target_tree_ids` are located in the first few regions, remaining regions
+    are skipped immediately, and any future query for other regions resumes seamlessly from the cache.
     """
     use_rapid = _is_rapidocr_available()
     engine_tag = "v4_rapid" if use_rapid else "v4_tess"
     cache_file = _ocr_cache_path(pdf_path, page_index, engine_tag=engine_tag)
+
+    cached_mode = ""
+    cached_tiles: dict[str, list[tuple[str, pymupdf.Rect]]] = {}
 
     if cache_file.is_file():
         try:
             cached = json.loads(cache_file.read_text(encoding="utf-8"))
             if isinstance(cached, list) and len(cached) > 0:
                 return [(item["t"], pymupdf.Rect(*item["r"])) for item in cached]
-            if isinstance(cached, dict) and isinstance(cached.get("items"), list) and len(cached["items"]) > 0:
-                return [(item["t"], pymupdf.Rect(*item["r"])) for item in cached["items"]]
+            if isinstance(cached, dict):
+                if isinstance(cached.get("tiles"), dict) and cached["tiles"]:
+                    cached_mode = str(cached.get("mode") or "")
+                    total_expected = int(cached.get("total_tiles") or 12)
+                    is_complete = bool(cached.get("complete")) or len(cached["tiles"]) >= total_expected
+                    cached_labels: list[tuple[str, pymupdf.Rect]] = []
+                    for k, raw_list in cached["tiles"].items():
+                        if isinstance(raw_list, list):
+                            tlist = [(it["t"], pymupdf.Rect(*it["r"])) for it in raw_list]
+                            cached_tiles[str(k)] = tlist
+                            cached_labels = _merge_dedup_labels(cached_labels, tlist)
+                    if cached_labels and (
+                        is_complete or _all_targets_found_on_main_map(target_tree_ids, cached_labels)
+                    ):
+                        return cached_labels
+                elif isinstance(cached.get("items"), list) and len(cached["items"]) > 0:
+                    return [(item["t"], pymupdf.Rect(*item["r"])) for item in cached["items"]]
         except Exception:
-            pass
+            cached_mode = ""
+            cached_tiles = {}
 
     doc = page.parent
     ocg_keep = _find_tree_label_ocg_indices(doc) if doc is not None else []
     found: list[tuple[str, pymupdf.Rect]] = []
+    active_mode = ""
+    active_tiles: dict[str, list[tuple[str, pymupdf.Rect]]] = {}
+    total_tiles = 12
 
     if use_rapid:
         engine = _get_rapidocr()
@@ -722,8 +815,9 @@ def _extract_page_labels_ocr(
             return []
 
         # Pass 1 (Fastest & cleanest): If CAD PDF has dedicated Tree Number / Tree Text OCG layer(s),
-        # scan ONLY that isolated layer (blank tiles skip in <1ms; zero building/road clutter).
-        if ocg_keep and doc is not None:
+        # scan ONLY that isolated layer region-by-region (blank regions skip in <1ms; early-stops on match).
+        if ocg_keep and doc is not None and cached_mode != "full":
+            ocg_tiles = dict(cached_tiles) if cached_mode == "ocg" else {}
             with _isolate_ocg_layers(doc, ocg_keep) as isolated:
                 if isolated:
                     found = _run_rapidocr_tiled_pass(
@@ -733,11 +827,17 @@ def _extract_page_labels_ocr(
                         cols_land=4,
                         rows_land=3,
                         tile_progress_cb=tile_progress_cb,
+                        tiles_out=ocg_tiles,
+                        stop_targets=target_tree_ids,
                     )
+            likely_cnt = sum(1 for t, _ in found if _is_likely_tree_label(t))
+            if _all_targets_found_on_main_map(target_tree_ids, found) or likely_cnt >= 8:
+                active_mode = "ocg"
+                active_tiles = ocg_tiles
 
-        # Pass 2 (Fallback ONLY if PDF had no OCG tree-number layer, or that OCG layer was practically empty):
-        likely_cnt = sum(1 for t, _ in found if _is_likely_tree_label(t))
-        if not ocg_keep or likely_cnt < 8:
+        # Pass 2 (Fallback ONLY if PDF had no OCG tree-number layer, or all 12 OCG regions were empty):
+        if not active_mode:
+            full_tiles = dict(cached_tiles) if cached_mode == "full" else {}
             full_pass = _run_rapidocr_tiled_pass(
                 page,
                 engine,
@@ -745,8 +845,12 @@ def _extract_page_labels_ocr(
                 cols_land=4,
                 rows_land=3,
                 tile_progress_cb=tile_progress_cb,
+                tiles_out=full_tiles,
+                stop_targets=target_tree_ids,
             )
             found = _merge_dedup_labels(found, full_pass)
+            active_mode = "full"
+            active_tiles = full_tiles
     else:
         cmd, off_path = _find_tesseract_bin()
         if cmd is None:
@@ -756,18 +860,33 @@ def _extract_page_labels_ocr(
             with _isolate_ocg_layers(doc, ocg_keep) as isolated:
                 if isolated:
                     found = _run_tiled_ocr_pass(
-                        page, cmd, off_path, mode="autocontrast", tile_progress_cb=tile_progress_cb
+                        page,
+                        cmd,
+                        off_path,
+                        mode="autocontrast",
+                        tile_progress_cb=tile_progress_cb,
+                        stop_targets=target_tree_ids,
                     )
 
         if not any(_is_likely_tree_label(t) for t, _ in found):
             dark_pass = _run_tiled_ocr_pass(
-                page, cmd, off_path, mode="cad_dark", tile_progress_cb=tile_progress_cb
+                page,
+                cmd,
+                off_path,
+                mode="cad_dark",
+                tile_progress_cb=tile_progress_cb,
+                stop_targets=target_tree_ids,
             )
             found = _merge_dedup_labels(found, dark_pass)
 
         if not any(_is_likely_tree_label(t) for t, _ in found):
             fallback = _run_tiled_ocr_pass(
-                page, cmd, off_path, mode="autocontrast", tile_progress_cb=tile_progress_cb
+                page,
+                cmd,
+                off_path,
+                mode="autocontrast",
+                tile_progress_cb=tile_progress_cb,
+                stop_targets=target_tree_ids,
             )
             if len(fallback) > len(found):
                 found = fallback
@@ -775,11 +894,23 @@ def _extract_page_labels_ocr(
     # Only cache non-empty results so transient OCR errors never poison future runs
     if found:
         try:
+            if active_tiles:
+                payload: Any = {
+                    "mode": active_mode,
+                    "total_tiles": total_tiles,
+                    "complete": len(active_tiles) >= total_tiles,
+                    "tiles": {
+                        k: [
+                            {"t": t, "r": [round(r.x0, 2), round(r.y0, 2), round(r.x1, 2), round(r.y1, 2)]}
+                            for t, r in v
+                        ]
+                        for k, v in active_tiles.items()
+                    },
+                }
+            else:
+                payload = [{"t": t, "r": [r.x0, r.y0, r.x1, r.y1]} for t, r in found]
             cache_file.write_text(
-                json.dumps(
-                    [{"t": t, "r": [r.x0, r.y0, r.x1, r.y1]} for t, r in found],
-                    ensure_ascii=False,
-                ),
+                json.dumps(payload, ensure_ascii=False),
                 encoding="utf-8",
             )
         except OSError:
@@ -1153,42 +1284,37 @@ def _estimate_label_height_pt(items: list[tuple[str, pymupdf.Rect]]) -> float:
 def _readable_span_limits(
     items: list[tuple[str, pymupdf.Rect]],
     page_rect: pymupdf.Rect,
-) -> tuple[float, float]:
-    """Compute max (span_w, span_h) so rendered tree labels remain crisp (>=18px tall in 2200px output).
+) -> tuple[float, float, float]:
+    """Compute tight regional (max_span_w, max_span_h, max_gap_dist) so Tree IDs stay large & sharp in Word.
 
-    On giant dense estates like So Uk (1200+ trees, ~3.5pt labels), this tightens the max cluster
-    width so trees across opposite ends of the estate are NEVER merged into one unreadable overview.
+    Note: AutoCAD SHX `annot.rect` and RapidOCR boxes include ~2x padding (~9-10pt around ~4-5pt glyphs),
+    so we cap cluster span to <= 18% of page width (~1 building block) AND enforce a nearest-neighbor gap
+    limit (`max_gap_dist`) so trees across separate blocks/roads split into 2+ crisp close-up screenshots.
     """
     med_h = _estimate_label_height_pt(items)
-    # Target: final crop width <= med_h * 95 -> at 2200px width, each label is >= ~23px tall!
-    # Reserve ~30% for crop padding around the cluster span.
-    label_cap_w = med_h * 68.0
-    label_cap_h = med_h * 46.0
+    label_cap_w = med_h * 22.0
+    label_cap_h = med_h * 18.0
 
-    max_span_w = min(page_rect.width * 0.36, max(label_cap_w, page_rect.width * 0.14))
-    max_span_h = min(page_rect.height * 0.36, max(label_cap_h, page_rect.height * 0.14))
-    return max_span_w, max_span_h
+    max_span_w = min(page_rect.width * 0.18, max(label_cap_w, page_rect.width * 0.115))
+    max_span_h = min(page_rect.height * 0.20, max(label_cap_h, page_rect.height * 0.12))
+    page_diag = math.hypot(page_rect.width, page_rect.height)
+    max_gap_dist = min(max_span_w * 0.76, page_diag * 0.105)
+    return max_span_w, max_span_h, max_gap_dist
 
 
 def _cluster_points(
     items: list[tuple[str, pymupdf.Rect]],
     page_rect: pymupdf.Rect,
 ) -> list[list[tuple[str, pymupdf.Rect]]]:
-    """Group tree rects into diameter-bounded spatial clusters so every crop stays sharp & readable.
+    """Group tree rects into tight regional clusters (both diameter-bounded AND gap-bounded).
 
-    Uses bounding-box-constrained greedy clustering instead of single-linkage BFS, completely
-    eliminating the 'chaining bug' where trees spread across a giant estate get merged into 1 map.
+    Splits distant trees into 2, 3, or more zoomed-in regional crops so no single screenshot ever
+    zooms out across multiple distant blocks with unreadable Tree IDs.
     """
     if len(items) <= 1:
         return [items] if items else []
 
-    max_span_w, max_span_h = _readable_span_limits(items, page_rect)
-
-    # Fast path: all trees already fit comfortably within a single readable view
-    xs = [r.x0 for _, r in items] + [r.x1 for _, r in items]
-    ys = [r.y0 for _, r in items] + [r.y1 for _, r in items]
-    if (max(xs) - min(xs)) <= max_span_w and (max(ys) - min(ys)) <= max_span_h:
-        return [items]
+    max_span_w, max_span_h, max_gap_dist = _readable_span_limits(items, page_rect)
 
     # Sort spatially (left-to-right, top-to-bottom) for deterministic seeding
     indexed = sorted(
@@ -1204,11 +1330,10 @@ def _cluster_points(
         min_x, max_x = seed[1].x0, seed[1].x1
         min_y, max_y = seed[1].y0, seed[1].y1
 
-        # Iteratively absorb the nearest remaining tree whose inclusion keeps the
-        # ENTIRE cluster bounding box strictly within (max_span_w, max_span_h).
+        # Iteratively absorb the nearest remaining tree ONLY IF:
+        # 1. Its distance to the nearest tree already in `cluster` <= `max_gap_dist` (no empty-block bridging), AND
+        # 2. The entire cluster bounding box remains strictly within `(max_span_w, max_span_h)`.
         while True:
-            cx = (min_x + max_x) / 2.0
-            cy = (min_y + max_y) / 2.0
             best_idx = -1
             best_dist = float("inf")
             for idx, (_tid, r) in enumerate(remaining):
@@ -1216,13 +1341,17 @@ def _cluster_points(
                 n_max_x = max(max_x, r.x1)
                 n_min_y = min(min_y, r.y0)
                 n_max_y = max(max_y, r.y1)
-                if (n_max_x - n_min_x) <= max_span_w and (n_max_y - n_min_y) <= max_span_h:
-                    rx = (r.x0 + r.x1) / 2.0
-                    ry = (r.y0 + r.y1) / 2.0
-                    d = math.hypot(rx - cx, ry - cy)
-                    if d < best_dist:
-                        best_dist = d
-                        best_idx = idx
+                if (n_max_x - n_min_x) > max_span_w or (n_max_y - n_min_y) > max_span_h:
+                    continue
+                rx = (r.x0 + r.x1) / 2.0
+                ry = (r.y0 + r.y1) / 2.0
+                nearest_member_d = min(
+                    math.hypot(rx - (mr.x0 + mr.x1) / 2.0, ry - (mr.y0 + mr.y1) / 2.0)
+                    for _, mr in cluster
+                )
+                if nearest_member_d <= max_gap_dist and nearest_member_d < best_dist:
+                    best_dist = nearest_member_d
+                    best_idx = idx
             if best_idx < 0:
                 break
             nxt = remaining.pop(best_idx)
@@ -1243,7 +1372,7 @@ def _compute_crop_rect(
     cluster: list[tuple[str, pymupdf.Rect]],
     page_rect: pymupdf.Rect,
 ) -> pymupdf.Rect:
-    """Compute a readable, nicely padded landscape crop rect around a cluster of trees."""
+    """Compute a zoomed-in regional crop rect showing surrounding building context while keeping Tree IDs large."""
     min_x = min(r.x0 for _, r in cluster)
     max_x = max(r.x1 for _, r in cluster)
     min_y = min(r.y0 for _, r in cluster)
@@ -1253,13 +1382,12 @@ def _compute_crop_rect(
     span_h = max_y - min_y
     med_h = _estimate_label_height_pt(cluster)
 
-    # Scale minimum crop window to label size so dense estates zoom in tightly enough to read clearly,
-    # while still showing surrounding buildings/roads for orientation.
-    min_crop_w = min(max(page_rect.width * 0.14, med_h * 34.0), max(page_rect.width * 0.24, 220.0))
-    min_crop_h = min(max(page_rect.height * 0.12, med_h * 22.0), max(page_rect.height * 0.18, 130.0))
+    # Tight close-up window (~12.5%-16.5% of map width for single/pair trees) showing immediate block & road
+    min_crop_w = min(max(page_rect.width * 0.125, med_h * 16.0), max(page_rect.width * 0.165, 150.0))
+    min_crop_h = min(max(page_rect.height * 0.115, med_h * 12.0), max(page_rect.height * 0.155, 108.0))
 
-    pad_x = max(span_w * 0.25, med_h * 7.0, 35.0)
-    pad_y = max(span_h * 0.28, med_h * 5.5, 28.0)
+    pad_x = max(span_w * 0.22, med_h * 4.5, page_rect.width * 0.032, 28.0)
+    pad_y = max(span_h * 0.24, med_h * 4.0, page_rect.height * 0.035, 24.0)
 
     x0 = min_x - pad_x
     x1 = max_x + pad_x
@@ -1276,16 +1404,16 @@ def _compute_crop_rect(
         y0 = cy - min_crop_h / 2.0
         y1 = cy + min_crop_h / 2.0
 
-    # Gently normalize aspect ratio toward ~1.65:1 (landscape) so it fits the Form 3 table cleanly
+    # Keep comfortable ~4:3 to ~2:1 landscape proportions (matching human Form 3 crops ~1.36:1 - 1.85:1)
     cur_w = x1 - x0
     cur_h = y1 - y0
-    if cur_w / max(cur_h, 1.0) < 1.35:
-        target_w = cur_h * 1.55
+    if cur_w / max(cur_h, 1.0) < 1.28:
+        target_w = cur_h * 1.36
         cx = (x0 + x1) / 2.0
         x0 = cx - target_w / 2.0
         x1 = cx + target_w / 2.0
-    elif cur_w / max(cur_h, 1.0) > 2.35:
-        target_h = cur_w / 2.05
+    elif cur_w / max(cur_h, 1.0) > 2.20:
+        target_h = cur_w / 1.90
         cy = (y0 + y1) / 2.0
         y0 = cy - target_h / 2.0
         y1 = cy + target_h / 2.0
@@ -1510,7 +1638,7 @@ def extract_location_plans(
                 pdf_path,
                 page,
                 pno,
-                target_tree_ids=target_tree_ids,
+                target_tree_ids=sorted(remaining_to_find),
                 allow_ocr=True,
                 tile_progress_cb=_on_tile,
             )
@@ -1615,7 +1743,7 @@ def extract_location_plans(
             page = doc[pno]
             for cluster in clusters:
                 crop_rect = _compute_crop_rect(cluster, prect)
-                scale = min(max(target_width_px / max(crop_rect.width, 1.0), 2.5), 10.0)
+                scale = min(max(target_width_px / max(crop_rect.width, 1.0), 2.5), 14.0)
                 mat = pymupdf.Matrix(scale, scale)
                 pix = page.get_pixmap(clip=crop_rect, matrix=mat, annots=False, alpha=False)
                 png_bytes = pix.tobytes("png")
