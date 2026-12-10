@@ -65,10 +65,8 @@
       <div class="date-bar">
         <div class="date-group">
           <label for="workDate"><strong>選擇工作日期：</strong></label>
-          <input type="date" id="workDate" />
-          <select id="recentDatesSelect">
-            <option value="">— 快速選擇最近工作日期 —</option>
-          </select>
+          <input type="date" id="workDate" list="recentDatesList" />
+          <datalist id="recentDatesList"></datalist>
           <button id="btnInspect" class="btn btn-primary">讀取當日屋邨與樹木</button>
         </div>
         <div class="date-group">

@@ -58,11 +58,12 @@
     );
     $("sourcePills").innerHTML = pills.join("");
 
-    // Populate recent dates dropdown
-    const sel = $("recentDatesSelect");
+    // Populate recent dates datalist suggestions for the single date picker
+    const dl = $("recentDatesList");
     const dates = data.recent_dates || [];
-    sel.innerHTML = `<option value="">— 快速選擇最近工作日期 —</option>` +
-      dates.map((d) => `<option value="${esc(d)}">${esc(d)}</option>`).join("");
+    if (dl) {
+      dl.innerHTML = dates.map((d) => `<option value="${esc(d)}"></option>`).join("");
+    }
     if (!$("workDate").value && dates.length > 0) {
       $("workDate").value = dates[0];
     }
@@ -342,9 +343,8 @@
       }
     });
   }
-  $("recentDatesSelect").addEventListener("change", (e) => {
-    if (e.target.value) {
-      $("workDate").value = e.target.value;
+  $("workDate").addEventListener("change", () => {
+    if ($("workDate").value) {
       doInspect();
     }
   });
