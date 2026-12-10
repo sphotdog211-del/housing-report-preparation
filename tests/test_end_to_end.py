@@ -994,6 +994,38 @@ def test_rapidocr_token_recovery_keyplan_dedup_and_so_uk_nonchaining_clustering(
         assert px_label_h >= 16.0, f"Crop too wide ({crop.width:.1f}pt): label only {px_label_h:.1f}px tall"
 
 
+def test_sparse_shx_annotations_still_trigger_ocr(tmp_path: Path, monkeypatch):
+    """Reproduce Sheung Tak Estate bug: 3-4 non-matching SHX annotations must NOT block OCR fallback."""
+    import pymupdf
+    import pdf_plan
+
+    pdf_file = tmp_path / "STA_Tree Survey Plan 01.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=1191, height=842)
+    # 4 stray SHX annotations (e.g. legend/partial edits) that do NOT cover requested STA-T0004 / STA-T0006
+    for idx, tag in enumerate(("T01", "A10", "STA-T9991", "STA-T9992")):
+        annot = page.add_text_annot((100 + idx * 30, 100), tag)
+        annot.update()
+    doc.save(pdf_file)
+    doc.close()
+
+    ocr_called = {"count": 0}
+
+    def fake_ocr(_pdf_path, _page, _pno, **_kw):
+        ocr_called["count"] += 1
+        return [
+            ("STA-T0004", pymupdf.Rect(300, 300, 324, 310)),
+            ("STA-T0006", pymupdf.Rect(340, 310, 364, 320)),
+        ]
+
+    monkeypatch.setattr(pdf_plan, "_extract_page_labels_ocr", fake_ocr)
+    res = pdf_plan.extract_location_plans([pdf_file], ["STA-T0004", "STA-T0006"])
+    assert ocr_called["count"] == 1
+    assert set(res.matched_trees) == {"STA-T0004", "STA-T0006"}
+    assert res.missing_trees == []
+    assert len(res.crops) == 1
+
+
 
 
 

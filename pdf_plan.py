@@ -47,7 +47,7 @@ except ImportError:  # pragma: no cover
     np = None  # type: ignore[assignment]
 
 SUFFIX_RE = re.compile(r"(?:^|-)([A-Z])0*(\d+)\b", re.IGNORECASE)
-LIKELY_TREE_LABEL_RE = re.compile(r"^(?:[A-Z][A-Z0-9/]{0,7}-[A-Z]\d{2,5}|[TA]\d{2,5})$", re.IGNORECASE)
+LIKELY_TREE_LABEL_RE = re.compile(r"^(?:[A-Z][A-Z0-9/]{0,7}-[A-Z]\d{2,5}|[TA]\d{3,5})$", re.IGNORECASE)
 OCR_WHITELIST_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-"
 OCR_WHITELIST_CFG = f"--psm 11 -c tessedit_char_whitelist={OCR_WHITELIST_CHARS}"
 _WIN_CREATE_NO_WINDOW = 0x08000000
@@ -887,15 +887,17 @@ def _extract_page_labels_with_meta(
         if content and SUFFIX_RE.search(content):
             shx_labels.append((content, pymupdf.Rect(annot.rect)))
     shx_likely = sum(1 for t, _ in shx_labels if _is_likely_tree_label(t))
-    shx_target_hit = any(_match_tree_in_labels(tid, shx_labels) is not None for tid in targets)
-    if shx_likely >= 3 or shx_target_hit:
+    shx_all_hit = bool(targets) and all(_match_tree_in_labels(tid, shx_labels) is not None for tid in targets)
+    # Only skip OCR if SHX already found ALL target trees OR clearly covers a full tree map (>= 20 labels).
+    # A handful of 3-4 legend/title-block/partial SHX annotations (like STA SHX=4, hit=0) MUST fall through to OCR!
+    if shx_all_hit or shx_likely >= 20:
         return shx_labels, True, False, {"shx": len(shx_labels), "text": 0, "ocr": 0, "ocr_ran": False}
 
     # 2. Regular PDF text words (if CAD map uses TrueType text instead of SHX)
     text_labels = _collect_vector_word_labels(page)
     text_likely = sum(1 for t, _ in text_labels if _is_likely_tree_label(t))
-    text_target_hit = any(_match_tree_in_labels(tid, text_labels) is not None for tid in targets)
-    if text_likely >= 3 or text_target_hit:
+    text_all_hit = bool(targets) and all(_match_tree_in_labels(tid, text_labels) is not None for tid in targets)
+    if text_all_hit or text_likely >= 20:
         return text_labels, False, False, {"shx": len(shx_labels), "text": len(text_labels), "ocr": 0, "ocr_ran": False}
 
     # 3. 3-layer CAD-aware OCR fallback (OCG isolation + RapidOCR PP-OCRv4 / Tesseract fallback)
@@ -904,7 +906,7 @@ def _extract_page_labels_with_meta(
     except TypeError:
         # Compatibility for monkeypatched 3-arg stubs in tests
         ocr_labels = _extract_page_labels_ocr(pdf_path, page, page_index)
-    combined = ocr_labels + shx_labels + text_labels
+    combined = shx_labels + text_labels + ocr_labels
     return (
         combined,
         False,
