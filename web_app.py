@@ -11,14 +11,12 @@ Complies with intranet-portal PLUGIN_CONTRACT.md:
 
 from __future__ import annotations
 
-import hmac
 import json
 import os
 import queue
 import threading
 import time
-import urllib.parse
-import urllib.request
+import traceback
 import uuid
 import zipfile
 from datetime import date, datetime
@@ -47,10 +45,13 @@ from docx_builder import (
     inspect_existing_docx,
 )
 from pdf_plan import extract_location_plans
+from portal_sdk import PortalIntegration
 
 APP_DIR = Path(__file__).resolve().parent
 APP_ID = "housing-report-preparation"
+APP_NAME = "Form 3 Routine Report"
 APP_VERSION = "v1.0"
+DEFAULT_PORT = 8768
 DEFAULT_TEMPLATE_PATH = APP_DIR / "templates_docx" / "TSC_Form_03_Blank_Template.docx"
 
 
@@ -63,47 +64,6 @@ def _resolve_data_dir() -> Path:
     d = APP_DIR / "web_data"
     d.mkdir(parents=True, exist_ok=True)
     return d
-
-
-def _load_portal_secret() -> str:
-    env_secret = os.environ.get("PORTAL_SHARED_SECRET", "").strip()
-    if env_secret:
-        return env_secret
-    data_root = os.environ.get("INTRANET_DATA_DIR", "").strip()
-    if data_root:
-        key_file = Path(data_root) / "portal_secret.key"
-        if key_file.is_file():
-            try:
-                return key_file.read_text(encoding="utf-8").strip()
-            except OSError:
-                pass
-    return ""
-
-
-def _portal_internal_url() -> str:
-    return os.environ.get("PORTAL_INTERNAL_URL", "http://127.0.0.1:80").strip().rstrip("/")
-
-
-def _report_portal_audit(payload: dict[str, Any]) -> None:
-    secret = _load_portal_secret()
-    portal_url = _portal_internal_url()
-    if not secret or not portal_url:
-        return
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        f"{portal_url}/api/internal/audit",
-        data=body,
-        method="POST",
-        headers={
-            "X-Portal-Secret": secret,
-            "Content-Type": "application/json; charset=utf-8",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=2.5):
-            pass
-    except Exception:
-        pass
 
 
 def _now_str() -> str:
@@ -131,7 +91,13 @@ def _next_versioned_path(output_dir: Path, filename: str) -> Path:
         v += 1
 
 
-def create_app(data_dir: Path | None = None, template_path: Path | None = None) -> Flask:
+def create_app(
+    data_dir: Path | None = None,
+    template_path: Path | None = None,
+    *,
+    portal_secret: str | None = None,
+    portal_internal_url: str | None = None,
+) -> Flask:
     app = Flask(
         __name__,
         template_folder=str(APP_DIR / "templates"),
@@ -150,6 +116,18 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
     job_queue: queue.Queue[str] = queue.Queue()
     jobs: dict[str, dict[str, Any]] = {}
     worker_busy = {"busy": False}
+
+    portal = PortalIntegration(
+        app,
+        app_id=APP_ID,
+        app_name=APP_NAME,
+        version=APP_VERSION,
+        app_root=APP_DIR,
+        health_provider=lambda: {"busy": worker_busy["busy"], "queue_pending": job_queue.qsize()},
+        portal_secret=portal_secret,
+        portal_internal_url=portal_internal_url,
+    )
+    app.extensions["portal_integration"] = portal
 
     default_settings = {
         "referral_path": "",
@@ -211,16 +189,8 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
             )
 
     def _current_user() -> tuple[str, str]:
-        secret = _load_portal_secret()
-        hdr_secret = request.headers.get("X-Portal-Secret", "").strip()
-        if secret and hmac.compare_digest(secret, hdr_secret):
-            user = request.headers.get("X-Portal-User", "").strip() or "user"
-            role = request.headers.get("X-Portal-Role", "").strip() or "user"
-            return user, role
-        # Standalone mode (no portal secret configured)
-        if not secret:
-            return "local", "admin"
-        return "anonymous", "user"
+        user, role, _ip = portal.current_identity()
+        return (user or ("local" if not portal.secret_loader.get() else "anonymous")), role
 
     def _process_job(job_id: str) -> None:
         with state_lock:
@@ -389,23 +359,42 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
                 job["finished_at"] = _now_str()
                 job["elapsed_s"] = elapsed
 
-            _report_portal_audit(
-                {
-                    "username": job["username"],
-                    "client_ip": job.get("client_ip", ""),
-                    "app_id": APP_ID,
-                    "action": "generate",
-                    "source_name": f"{job['date']} ({len(job['estates'])} estates)",
-                    "status": "success" if ok_count > 0 else "skipped",
-                    "elapsed_s": elapsed,
-                    "summary": f"日期 {job['date']}・成功生成 {ok_count}/{len(results)} 份 Form 3",
-                    "output_target": cfg.get("output_dir", "") if job.get("save_to_server") else "browser_download",
-                }
+            portal.report_audit(
+                username=job["username"],
+                client_ip=job.get("client_ip", ""),
+                action="generate",
+                source_name=f"{job['date']} ({len(job['estates'])} estates)",
+                status="success" if ok_count > 0 else "info",
+                elapsed_s=elapsed,
+                summary=f"日期 {job['date']}・成功生成 {ok_count}/{len(results)} 份 Form 3",
+                output_target=cfg.get("output_dir", "") if job.get("save_to_server") else "browser_download",
             )
         except Exception as exc:
+            tb_text = traceback.format_exc()
+            error_code = portal.report_error(
+                status_code=500,
+                summary=f"Form 3 任務失敗（{job.get('date', '')}）：{type(exc).__name__}: {exc}",
+                detail=f"Job ID: {job_id}\nDate: {job.get('date', '')}\n\nTraceback:\n{tb_text}",
+                username=job.get("username", ""),
+                client_ip=job.get("client_ip", ""),
+                method="POST",
+                path="/api/generate",
+            )
+            portal.report_audit(
+                username=job.get("username", ""),
+                client_ip=job.get("client_ip", ""),
+                action="generate",
+                source_name=f"{job.get('date', '')} ({len(job.get('estates', []))} estates)",
+                status="error",
+                elapsed_s=round(time.time() - t0, 2),
+                summary=f"Form 3 生成失敗：{exc}" + (f" [{error_code}]" if error_code else ""),
+                error_message=str(exc),
+            )
             with state_lock:
                 job["status"] = "error"
-                job["error"] = str(exc)
+                job["error"] = f"{exc}" + (f"（錯誤編號：{error_code}）" if error_code else "")
+                if error_code:
+                    job["error_code"] = error_code
                 job["finished_at"] = _now_str()
         finally:
             with state_lock:
@@ -422,17 +411,6 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
     threading.Thread(target=_worker_loop, daemon=True).start()
 
     # ── Routes ────────────────────────────────────────────────────────────────
-
-    @app.get("/health")
-    def health():
-        return jsonify(
-            {
-                "status": "ok",
-                "version": APP_VERSION,
-                "busy": worker_busy["busy"],
-                "queue_pending": job_queue.qsize(),
-            }
-        )
 
     @app.get("/")
     def index():
@@ -622,7 +600,8 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
 
     @app.post("/api/generate")
     def api_generate():
-        user, _ = _current_user()
+        user, _role, client_ip = portal.current_identity()
+        user = user or ("local" if not portal.secret_loader.get() else "anonymous")
         payload = request.get_json(silent=True) or {}
         date_str = (payload.get("date") or "").strip()
         estates = payload.get("estates") or []
@@ -640,7 +619,7 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
             "job_id": job_id,
             "date": date_str,
             "username": user,
-            "client_ip": request.headers.get("X-Forwarded-For", request.remote_addr or ""),
+            "client_ip": client_ip,
             "save_to_server": save_to_server,
             "estates": estates,
             "status": "queued",
@@ -686,13 +665,8 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
 
 
 if __name__ == "__main__":
-    host = os.environ.get("HOST", "127.0.0.1")
-    port = int(os.environ.get("PORT", "8768"))
+    host = os.environ.get("HOST", "127.0.0.1").strip() or "127.0.0.1"
+    port = PortalIntegration.resolve_port(default_port=DEFAULT_PORT, custom_env="PORT")
     app = create_app()
-    try:
-        from waitress import serve
-
-        print(f"Form 3 Routine Report server running on http://{host}:{port}/")
-        serve(app, host=host, port=port, threads=4)
-    except ImportError:
-        app.run(host=host, port=port, debug=False)
+    print(f"Form 3 Routine Report server running on http://{host}:{port}/", flush=True)
+    app.extensions["portal_integration"].serve(host=host, port=port, threads=4)

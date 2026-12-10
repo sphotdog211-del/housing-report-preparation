@@ -223,3 +223,111 @@ def test_flask_web_app_api(tmp_path: Path):
     assert jr["status"] == "done"
     assert jr["results"][0]["status"] == "success"
     assert (out_dir / "TSC_Form 03 Cheung Sha Wan Estate 20261005.docx").is_file()
+
+
+def test_shared_estates_csv_seeding_and_live_sync(tmp_path: Path, monkeypatch):
+    from data_sources import load_estates_csv, resolve_estates_csv_path
+
+    data_root = tmp_path / "intranet_data"
+    monkeypatch.setenv("INTRANET_DATA_DIR", str(data_root))
+    monkeypatch.delenv("HOUSING_ESTATES_PATH", raising=False)
+
+    # First lookup auto-seeds INTRANET_DATA_DIR/shared/estates.csv from built-in estates.csv
+    resolved = resolve_estates_csv_path()
+    expected = data_root / "shared" / "estates.csv"
+    assert resolved == expected
+    assert expected.is_file()
+    baseline = load_estates_csv()
+    assert len(baseline) > 0
+
+    # Updating shared/estates.csv (e.g. from Housing Work Order) is reflected immediately without restart
+    with expected.open("a", encoding="utf-8", newline="") as f:
+        f.write("\nShared Sync Estate,共享測試邨,SSE\n")
+    updated = load_estates_csv()
+    assert any(e.prefix == "SSE" and e.chinese_name == "共享測試邨" for e in updated)
+
+
+def test_portal_sso_csrf_and_waitress_3x_compatibility(tmp_path: Path):
+    import http.client
+    import json
+    import threading
+    import waitress
+    from web_app import create_app
+
+    secret = "form3-portal-secret-2026"
+    app = create_app(
+        data_dir=tmp_path / "app_data",
+        portal_secret=secret,
+        portal_internal_url="http://127.0.0.1:1",
+    )
+    client = app.test_client()
+
+    # /health and /api/health stay exempt and expose sso_configured=True
+    for endpoint in ("/health", "/api/health"):
+        r = client.get(endpoint)
+        assert r.status_code == 200
+        assert r.headers.get("Access-Control-Allow-Origin") is None
+        assert r.get_json()["sso_configured"] is True
+
+    # Direct access blocked when secret is configured
+    assert client.get("/api/status", environ_base={"REMOTE_ADDR": "127.0.0.1"}).status_code == 403
+
+    # Real Waitress 3.x server with clear_untrusted_proxy_headers=False accepts proxied LAN POST with :80 normalization
+    srv = waitress.create_server(
+        app,
+        host="127.0.0.1",
+        port=0,
+        threads=4,
+        clear_untrusted_proxy_headers=False,
+    )
+    port = srv.effective_port
+    t = threading.Thread(target=srv.run, daemon=True)
+    t.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        body = json.dumps({"output_dir": str(tmp_path / "out")}).encode("utf-8")
+        conn.request(
+            "POST",
+            "/api/settings",
+            body=body,
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                "Content-Type": "application/json",
+                "X-Portal-Secret": secret,
+                "X-Portal-User": "boss",
+                "X-Portal-Role": "admin",
+                "X-Portal-Host": "192.168.1.53:80",
+                "X-Portal-Client-IP": "192.168.1.88",
+                "X-Forwarded-Host": "192.168.1.53:80",
+                "Origin": "http://192.168.1.53",
+            },
+        )
+        resp = conn.getresponse()
+        resp_body = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        assert resp.status == 200
+        assert resp_body["ok"] is True
+
+        # Non-admin blocked from /api/settings
+        conn_u = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn_u.request(
+            "POST",
+            "/api/settings",
+            body=body,
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                "Content-Type": "application/json",
+                "X-Portal-Secret": secret,
+                "X-Portal-User": "nina",
+                "X-Portal-Role": "user",
+                "X-Portal-Host": "192.168.1.53",
+                "Origin": "http://192.168.1.53",
+            },
+        )
+        resp_u = conn_u.getresponse()
+        resp_u.read()
+        conn_u.close()
+        assert resp_u.status == 403
+    finally:
+        srv.close()
+

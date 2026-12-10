@@ -543,9 +543,40 @@ def list_recent_attendance_dates(xlsx_path: Path, limit: int = 45) -> list[str]:
     return [d.strftime("%Y-%m-%d") for d in sorted(dates_set, reverse=True)[:limit]]
 
 
+def resolve_estates_csv_path(csv_path: Path | None = None) -> Path:
+    """Resolve the shared estates.csv path (INTRANET_DATA_DIR/shared/estates.csv when running under CK Workspace).
+
+    If the shared file does not exist yet, it is atomically seeded from the built-in estates.csv
+    so both Housing Work Order and Form 3 Routine Report immediately share the same lookup table.
+    """
+    if csv_path is not None:
+        return csv_path
+    builtin = Path(__file__).resolve().parent / "estates.csv"
+    env_estates = os.environ.get("HOUSING_ESTATES_PATH", "").strip()
+    if env_estates:
+        return Path(env_estates)
+    data_root = os.environ.get("INTRANET_DATA_DIR", "").strip()
+    if data_root:
+        shared_csv = Path(data_root) / "shared" / "estates.csv"
+        if not shared_csv.is_file() and builtin.is_file():
+            try:
+                shared_csv.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = shared_csv.with_name(f".estates.{os.getpid()}.{id(shared_csv):x}.tmp")
+                tmp_path.write_bytes(builtin.read_bytes())
+                try:
+                    os.replace(tmp_path, shared_csv)
+                except OSError:
+                    tmp_path.unlink(missing_ok=True)
+            except OSError:
+                return builtin
+        if shared_csv.is_file():
+            return shared_csv
+    return builtin
+
+
 def load_estates_csv(csv_path: Path | None = None) -> list[EstateInfo]:
-    """Load built-in estates.csv (english, chinese, code) as baseline estate registry."""
-    path = csv_path or (Path(__file__).resolve().parent / "estates.csv")
+    """Load shared or built-in estates.csv (english, chinese, code) as baseline estate registry."""
+    path = resolve_estates_csv_path(csv_path)
     if not path.is_file():
         return []
     items: list[EstateInfo] = []

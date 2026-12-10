@@ -298,7 +298,7 @@
     $("btnGenerate").disabled = true;
     const res = await fetch("./api/generate", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
       body: JSON.stringify({
         date: currentInspect.date,
         estates: selectedEstates,
@@ -308,7 +308,10 @@
     const data = await res.json();
     $("btnGenerate").disabled = false;
     if (!res.ok) {
-      alert(data.error || "送出任務失敗");
+      const errCode = data.error_code || (res.headers.get("X-Portal-Error-Code") || "").trim();
+      let msg = data.error || "送出任務失敗";
+      if (errCode && !msg.includes(errCode)) msg += `（錯誤編號：${errCode}）`;
+      alert(msg);
       return;
     }
     pollJob(data.job_id);
@@ -325,7 +328,7 @@
       $("settingsMsg").textContent = "儲存中…";
       const res = await fetch("./api/settings", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
         body: JSON.stringify({
           attendance_path: $("cfgAttendance").value,
           referral_path: $("cfgReferral").value,
@@ -339,7 +342,10 @@
         $("settingsMsg").textContent = "已儲存！";
         await loadStatus();
       } else {
-        $("settingsMsg").textContent = data.error || "儲存失敗";
+        const errCode = data.error_code || (res.headers.get("X-Portal-Error-Code") || "").trim();
+        let msg = data.error || "儲存失敗";
+        if (errCode && !msg.includes(errCode)) msg += `（錯誤編號：${errCode}）`;
+        $("settingsMsg").textContent = msg;
       }
     });
   }
