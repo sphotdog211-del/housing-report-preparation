@@ -885,5 +885,55 @@ def test_completed_referrals_role_permissions_and_backup_restore_with_waitress(t
         srv.close()
 
 
+def test_fuzzy_estate_folder_matching_and_tram_excel_priority(tmp_path: Path):
+    import openpyxl
+    from data_sources import find_tram_estate_dir, load_tram_tree_data
+
+    # Mirror real NAS hierarchy: <root>/TRAM 2024-2025/KWS/Lei Cheong Uk Estate/04. Tree Inventory Record/
+    root = tmp_path / "KE_KW"
+    lcu_dir = root / "TRAM 2024-2025" / "KWS" / "Lei Cheong Uk Estate"
+    checklist_dir = lcu_dir / "01. Checklist"
+    inv_dir = lcu_dir / "04. Tree Inventory Record"
+    checklist_dir.mkdir(parents=True)
+    inv_dir.mkdir(parents=True)
+
+    # Unrelated checklist workbook in 01. Checklist must NOT shadow 04. Tree Inventory Record
+    wb_bad = openpyxl.Workbook()
+    wb_bad.active.append(["Item", "Status"])
+    wb_bad.active.append(["Check 1", "OK"])
+    wb_bad.save(checklist_dir / "checklist.xlsx")
+
+    wb_good = openpyxl.Workbook()
+    ws = wb_good.active
+    ws.append(["Tree No", "Tree Species", "Aggregated DBH (mm)", "Height (m)", "Crown Spread (m)"])
+    ws.append(["LCU-T0002", "Ficus microcarpa", 320, 9.5, 6])
+    wb_good.save(inv_dir / "LCU_Tree_Inventory_20250101.xlsx")
+
+    # Finds Lei Cheong Uk Estate from estates.csv name 'Lei Cheng UK Estate' (depth 3 under root)
+    found = find_tram_estate_dir(root, "LCU", estate_english="Lei Cheng UK Estate", estate_chinese="李鄭屋邨")
+    assert found == lcu_dir
+
+    # Loads real tree data from 04. Tree Inventory Record despite 01. Checklist/checklist.xlsx
+    trees = load_tram_tree_data(found)
+    assert "LCU-T0002" in trees
+    assert trees["LCU-T0002"]["dbh"] == "320"
+
+    # Collision guards: similar distinct estates MUST NOT false-match
+    (root / "TRAM 2024-2025" / "KWS" / "Hoi Ying Estate").mkdir(parents=True)
+    (root / "TRAM 2024-2025" / "KWS" / "Shin Ming Estate").mkdir(parents=True)
+    (root / "TRAM 2024-2025" / "KWS" / "Lok Wah South Estate").mkdir(parents=True)
+    (root / "TRAM 2024-2025" / "KWS" / "Sau Mau Ping South Estate").mkdir(parents=True)
+
+    assert find_tram_estate_dir(root, "CHY", estate_english="Choi Ying Estate", estate_chinese="彩盈邨") is None
+    assert find_tram_estate_dir(root, "KNM", estate_english="Kin Ming Estate", estate_chinese="健明邨") is None
+    assert find_tram_estate_dir(root, "LWN", estate_english="Lok Wah North Estate", estate_chinese="樂華北邨") is None
+    assert find_tram_estate_dir(root, "SMP", estate_english="Sau Mau Ping Estate", estate_chinese="秀茂坪邨") is None
+    assert (
+        find_tram_estate_dir(root, "SMPS", estate_english="Sau Mau Ping (South) Estate", estate_chinese="秀茂坪南邨")
+        == root / "TRAM 2024-2025" / "KWS" / "Sau Mau Ping South Estate"
+    )
+
+
+
 
 

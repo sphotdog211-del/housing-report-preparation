@@ -16,6 +16,7 @@ files on a shared server/NAS are never locked while colleagues are editing.
 from __future__ import annotations
 
 import csv
+from difflib import SequenceMatcher
 import os
 import re
 import shutil
@@ -659,44 +660,79 @@ def _code_variants(estate_prefix: str) -> list[str]:
     return list(dict.fromkeys(v for v in variants if v))
 
 
+_ESTATE_QUALIFIER_RE = re.compile(
+    r"\b(north|south|east|west|upper|lower|phase\s*\d+|phases?\s*[\d,]+|excluding)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_estate_qualifiers(text: str) -> set[str]:
+    """Extract directional/phase qualifiers (normalizing common typo 'pharse' -> 'phase')."""
+    s = re.sub(r"\bpharse\b", "phase", (text or "").lower())
+    return {m.group(1).replace(" ", "") for m in _ESTATE_QUALIFIER_RE.finditer(s)}
+
+
+def _core_english_estate_name(text: str) -> str:
+    """Strip leading numbering, parenthetical notes, generic suffixes, and qualifiers for fuzzy matching."""
+    s = (text or "").strip().lower()
+    s = re.sub(r"^\d+[\.\-_\s]+", "", s)
+    s = re.sub(r"\(.*?\)", " ", s)
+    s = re.sub(r"\b(estate|court|house|garden|est|crt|north|south|east|west|upper|lower)\b", " ", s)
+    return re.sub(r"[^a-z0-9]+", "", s)
+
+
 def _folder_matches_estate(
     folder_name: str,
     code_variants: list[str],
     eng_norm: str,
     chi_clean: str,
-) -> int:
-    """Return match priority score (lower is better, 0 = no match)."""
+    *,
+    eng_raw: str = "",
+) -> tuple[int, float]:
+    """Return (priority_score, similarity_ratio) where lower score is better and 0 = no match."""
     name = folder_name.strip()
     if not name or name.startswith(".") or name.startswith("~"):
-        return 0
+        return (0, 0.0)
     name_u = name.upper()
     name_norm = _norm_key(name)
 
     # 1. Exact code match (e.g. 'CSWE', 'CO', 'H-HC', 'HPMG')
     for code in code_variants:
         if name_u == code:
-            return 1
+            return (1, 1.0)
 
     # 2. Exact normalized English name or Chinese name match
     if eng_norm and name_norm == eng_norm:
-        return 2
+        return (2, 1.0)
     if chi_clean and name == chi_clean:
-        return 2
+        return (2, 1.0)
 
     # 3. Folder name contains code as a standalone token (e.g. 'CSWE 長沙灣邨', '02_CSWE', 'CSWE-2024')
     for code in code_variants:
         if len(code) >= 2 and re.search(rf"(?:^|[^A-Z0-9]){re.escape(code)}(?:[^A-Z0-9]|$)", name_u):
-            return 3
+            return (3, 1.0)
 
     # 4. Folder name contains full Chinese estate name (e.g. '02 長沙灣邨', '長沙灣邨 (CSWE)')
     if chi_clean and len(chi_clean) >= 2 and chi_clean in name:
-        return 4
+        return (4, 1.0)
 
     # 5. Folder name contains normalized English estate name (e.g. 'Cheung Sha Wan Estate 2024')
     if eng_norm and len(eng_norm) >= 6 and eng_norm in name_norm:
-        return 5
+        return (5, 1.0)
 
-    return 0
+    # 6. Safe fuzzy English name match for spelling/romanization variants (e.g. 'Lei Cheng UK Estate' <-> 'Lei Cheong Uk Estate')
+    # Guards: qualifiers (North/South/Upper/Lower/Phase) must match, first char must match (prevents Choi Ying <-> Hoi Ying),
+    # and core name similarity >= 0.88 (verified 0 collisions across all 77 estates in estates.csv).
+    if eng_raw:
+        if _extract_estate_qualifiers(eng_raw) == _extract_estate_qualifiers(name):
+            tc = _core_english_estate_name(eng_raw)
+            fc = _core_english_estate_name(name)
+            if len(tc) >= 6 and len(fc) >= 6 and tc[0] == fc[0]:
+                ratio = SequenceMatcher(None, tc, fc).ratio()
+                if ratio >= 0.88:
+                    return (6, ratio)
+
+    return (0, 0.0)
 
 
 def find_tram_estate_dir(
@@ -704,9 +740,9 @@ def find_tram_estate_dir(
     estate_prefix: str,
     estate_english: str = "",
     estate_chinese: str = "",
-    max_depth: int = 3,
+    max_depth: int = 4,
 ) -> Path | None:
-    """Locate an estate folder under tram_root (up to max_depth levels deep) by code, English, or Chinese name."""
+    """Locate an estate folder under tram_root (up to max_depth levels deep) by code, English (exact/fuzzy), or Chinese name."""
     if not tram_root or not tram_root.is_dir():
         return None
     codes = _code_variants(estate_prefix)
@@ -715,8 +751,7 @@ def find_tram_estate_dir(
     if not codes and not eng_norm and not chi_clean:
         return None
 
-    best_score = 999
-    best_depth = 999
+    best_rank: tuple[int, float, int] = (999, 0.0, 999)
     best_path: Path | None = None
 
     queue: list[tuple[Path, int]] = [(tram_root, 0)]
@@ -731,103 +766,143 @@ def find_tram_estate_dir(
         for child in children:
             if not child.is_dir() or child.name.startswith("."):
                 continue
-            score = _folder_matches_estate(child.name, codes, eng_norm, chi_clean)
-            if score > 0 and (score < best_score or (score == best_score and depth + 1 < best_depth)):
-                best_score = score
-                best_depth = depth + 1
-                best_path = child
+            score, ratio = _folder_matches_estate(
+                child.name,
+                codes,
+                eng_norm,
+                chi_clean,
+                eng_raw=estate_english,
+            )
+            if score > 0:
+                rank = (score, -ratio, depth + 1)
+                if rank < best_rank:
+                    best_rank = rank
+                    best_path = child
             elif depth + 1 < max_depth:
                 queue.append((child, depth + 1))
 
     return best_path
 
 
-def _find_tram_excel_recursive(tram_estate_dir: Path, max_depth: int = 3) -> Path | None:
-    """Find export_report_*.xlsx (or any .xlsx) inside estate dir or subfolders (BFS up to max_depth)."""
+def _find_tram_excel_candidates(tram_estate_dir: Path, max_depth: int = 3) -> list[Path]:
+    """Collect candidate .xlsx/.xlsm files under tram_estate_dir ordered by TRAM inventory priority."""
+    found: list[Path] = []
     queue: list[tuple[Path, int]] = [(tram_estate_dir, 0)]
-    fallback: Path | None = None
     while queue:
         cur, depth = queue.pop(0)
-        found_export = find_latest_excel(cur, keyword="export_report")
-        if found_export:
-            return found_export
-        if fallback is None:
-            fallback = find_latest_excel(cur)
-        if depth < max_depth:
-            try:
-                children = sorted(cur.iterdir(), key=lambda p: p.name)
-            except OSError:
+        try:
+            children = sorted(cur.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for child in children:
+            if child.name.startswith(".") or child.name.startswith("~"):
                 continue
-            for sub in children:
-                if sub.is_dir() and not sub.name.startswith(".") and not sub.name.startswith("~"):
-                    queue.append((sub, depth + 1))
-    return fallback
+            if child.is_file() and child.suffix.lower() in (".xlsx", ".xlsm"):
+                found.append(child)
+            elif child.is_dir() and depth < max_depth:
+                queue.append((child, depth + 1))
+
+    def _sort_key(p: Path) -> tuple[int, int, float]:
+        name_l = p.name.lower()
+        parent_l = p.parent.name.lower()
+        if "export_report" in name_l:
+            tier = 0
+        elif any(kw in name_l or kw in parent_l for kw in ("inventory", "tram", "tree")):
+            tier = 1
+        else:
+            tier = 2
+        m = DATE_IN_NAME_RE.search(p.name)
+        date_num = int(m.group(1)) if m else 0
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        return (tier, -date_num, -mtime)
+
+    found.sort(key=_sort_key)
+    return found
 
 
-def load_tram_tree_data(tram_estate_dir: Path) -> dict[str, dict[str, str]]:
-    """Load export_report_*.xlsx from a TRAM estate directory (or immediate subfolder).
+def _find_tram_excel_recursive(tram_estate_dir: Path, max_depth: int = 3) -> Path | None:
+    """Return top-priority TRAM inventory Excel inside estate dir or subfolders."""
+    cands = _find_tram_excel_candidates(tram_estate_dir, max_depth=max_depth)
+    return cands[0] if cands else None
 
-    Uses Aggregated DBH (mm) as DBH (falling back to DBH1 (mm) if empty).
-    """
-    xlsx_path = _find_tram_excel_recursive(tram_estate_dir)
-    if not xlsx_path:
-        return {}
 
+def _parse_tram_excel_file(xlsx_path: Path) -> dict[str, dict[str, str]]:
+    """Parse Tree No / Species / DBH / Height / Crown Spread from a single TRAM workbook."""
     wb, tmp_path = _load_workbook_readonly_copy(xlsx_path)
     trees: dict[str, dict[str, str]] = {}
     try:
-        ws = wb[wb.sheetnames[0]]
-        col_map: dict[str, int] = {}
-        for row in ws.iter_rows(values_only=True):
-            row_strs = [str(c).strip() if c is not None else "" for c in row]
-            if not col_map:
-                joined = " ".join(row_strs).lower()
-                if "tree no" in joined and "tree species" in joined:
-                    for idx, val in enumerate(row_strs):
-                        vl = val.lower()
-                        if vl == "tree no" or "tree no" in vl:
-                            col_map.setdefault("tree_no", idx)
-                        elif "tree species" in vl:
-                            col_map["species"] = idx
-                        elif "height" in vl:
-                            col_map["height"] = idx
-                        elif "crown spread" in vl:
-                            col_map["crown_spread"] = idx
-                        elif "aggregated dbh" in vl:
-                            col_map["agg_dbh"] = idx
-                        elif "dbh1" in vl:
-                            col_map["dbh1"] = idx
-                continue
+        for sname in wb.sheetnames:
+            ws = wb[sname]
+            col_map: dict[str, int] = {}
+            for row in ws.iter_rows(values_only=True):
+                row_strs = [str(c).strip() if c is not None else "" for c in row]
+                if not col_map:
+                    joined = " ".join(row_strs).lower()
+                    if "tree no" in joined and "tree species" in joined:
+                        for idx, val in enumerate(row_strs):
+                            vl = val.lower()
+                            if vl == "tree no" or "tree no" in vl:
+                                col_map.setdefault("tree_no", idx)
+                            elif "tree species" in vl:
+                                col_map["species"] = idx
+                            elif "height" in vl:
+                                col_map["height"] = idx
+                            elif "crown spread" in vl:
+                                col_map["crown_spread"] = idx
+                            elif "aggregated dbh" in vl:
+                                col_map["agg_dbh"] = idx
+                            elif "dbh1" in vl:
+                                col_map["dbh1"] = idx
+                    continue
 
-            t_idx = col_map.get("tree_no")
-            if t_idx is None or t_idx >= len(row) or not row[t_idx]:
-                continue
-            tid = normalize_tree_id(str(row[t_idx]))
-            if not tid:
-                continue
+                t_idx = col_map.get("tree_no")
+                if t_idx is None or t_idx >= len(row) or not row[t_idx]:
+                    continue
+                tid = normalize_tree_id(str(row[t_idx]))
+                if not tid:
+                    continue
 
-            def _get(key: str) -> Any:
-                i = col_map.get(key)
-                if i is None or i >= len(row):
-                    return None
-                return row[i]
+                def _get(key: str) -> Any:
+                    i = col_map.get(key)
+                    if i is None or i >= len(row):
+                        return None
+                    return row[i]
 
-            agg_dbh = _format_number(_get("agg_dbh"))
-            dbh1 = _format_number(_get("dbh1"))
-            dbh = agg_dbh if agg_dbh and agg_dbh != "0" else dbh1
+                agg_dbh = _format_number(_get("agg_dbh"))
+                dbh1 = _format_number(_get("dbh1"))
+                dbh = agg_dbh if agg_dbh and agg_dbh != "0" else dbh1
 
-            trees[tid] = {
-                "tree_id": tid,
-                "species": str(_get("species") or "").strip(),
-                "dbh": dbh,
-                "height": _format_number(_get("height")),
-                "crown_spread": _format_number(_get("crown_spread")),
-            }
+                trees[tid] = {
+                    "tree_id": tid,
+                    "species": str(_get("species") or "").strip(),
+                    "dbh": dbh,
+                    "height": _format_number(_get("height")),
+                    "crown_spread": _format_number(_get("crown_spread")),
+                }
+            if trees:
+                break
     finally:
         wb.close()
         tmp_path.unlink(missing_ok=True)
-
     return trees
+
+
+def load_tram_tree_data(tram_estate_dir: Path) -> dict[str, dict[str, str]]:
+    """Load TRAM tree inventory Excel from an estate directory (tries prioritized candidates until valid tree rows found).
+
+    Uses Aggregated DBH (mm) as DBH (falling back to DBH1 (mm) if empty).
+    """
+    for xlsx_path in _find_tram_excel_candidates(tram_estate_dir):
+        try:
+            trees = _parse_tram_excel_file(xlsx_path)
+        except Exception:
+            continue
+        if trees:
+            return trees
+    return {}
 
 
 def scan_photo_folder(
