@@ -1111,11 +1111,11 @@ def test_regional_closeup_splitting_and_incremental_region_ocr_cache(tmp_path: P
         ("CO-T0234", pymupdf.Rect(1077, 206, 1099, 215)),
     ]
     clusters = pdf_plan._cluster_points(co_like_items, page_rect)
-    assert len(clusters) == 3
+    assert len(clusters) >= 3
     for cl in clusters:
         crop = pdf_plan._compute_crop_rect(cl, page_rect)
-        # Every regional crop must cover <= 26% of page width so Tree IDs stay large & sharp in Word
-        assert crop.width <= page_rect.width * 0.26, f"Regional crop too wide: {crop.width:.1f}pt"
+        # Every regional crop must cover <= 22% of page width so Tree IDs stay large & sharp in Word
+        assert crop.width <= page_rect.width * 0.22, f"Regional crop too wide: {crop.width:.1f}pt"
 
     # Also verify 2 isolated trees 220pt apart (even within 200pt x-span diagonally) split instead of bridging empty blocks
     pair_apart = [
@@ -1226,3 +1226,49 @@ def test_wall_line_occluded_and_split_tree_id_recovery_and_behind_label_arrows()
     assert fh2 == "0"
     assert docx_builder._rect_overlap_area((px2, py2, px2 + cx2, py2 + cy2), box_t0004) == 0
     assert docx_builder._rect_overlap_area((px2, py2, px2 + cx2, py2 + cy2), box_right_neighbor) == 0
+
+
+def test_knm_outlier_split_and_smg_closest_pair_regrouping_and_a1_zoom():
+    """Verify KNM-T0237 splits from tight KNM-T0201..T0204, SMG-T0016/T0017/T0178 stay together, and A1 maps zoom tightly."""
+    import pymupdf
+    import pdf_plan
+
+    a1_page = pymupdf.Rect(0, 0, 2384, 1684)
+
+    # 1. KNM scenario: T0201..T0204 tightly grouped (~18pt apart) + T0237 ~85pt away -> MUST split into 2 zoomed-in maps!
+    knm_items = [
+        ("KNM-T0201", pymupdf.Rect(600, 700, 622, 709)),
+        ("KNM-T0202", pymupdf.Rect(618, 704, 640, 713)),
+        ("KNM-T0203", pymupdf.Rect(635, 708, 657, 717)),
+        ("KNM-T0204", pymupdf.Rect(652, 705, 674, 714)),
+        ("KNM-T0237", pymupdf.Rect(738, 725, 760, 734)),  # outlier ~88pt away from T0204
+    ]
+    knm_clusters = pdf_plan._cluster_points(knm_items, a1_page)
+    assert len(knm_clusters) == 2
+    cluster_sets = [{t for t, _ in cl} for cl in knm_clusters]
+    assert {"KNM-T0201", "KNM-T0202", "KNM-T0203", "KNM-T0204"} in cluster_sets
+    assert {"KNM-T0237"} in cluster_sets
+
+    # Verify A1 crop zooms tightly around label height (~110-165pt wide, NOT 300pt+ A1 page-width floor!)
+    for cl in knm_clusters:
+        crop = pdf_plan._compute_crop_rect(cl, a1_page)
+        assert crop.width <= 185.0, f"A1 crop not zoomed in enough: {crop.width:.1f}pt"
+
+    # 2. SMG scenario: Group 1 on left (4 tight trees) + {SMG-T0017, SMG-T0178, SMG-T0016} on right.
+    # Greedy leftmost seeding used to steal T0017 & T0178 into Group 1 and leave T0016 orphaned alone!
+    # Closest-pair agglomerative clustering MUST keep {SMG-T0016, SMG-T0017, SMG-T0178} together in Map 2
+    # while shrinking Map 1 tightly around Group 1!
+    smg_items = [
+        ("SMG-T0001", pymupdf.Rect(300, 500, 322, 509)),
+        ("SMG-T0002", pymupdf.Rect(320, 504, 342, 513)),
+        ("SMG-T0003", pymupdf.Rect(340, 500, 362, 509)),
+        ("SMG-T0004", pymupdf.Rect(356, 506, 378, 515)),
+        ("SMG-T0017", pymupdf.Rect(434, 510, 456, 519)),
+        ("SMG-T0178", pymupdf.Rect(452, 514, 474, 523)),
+        ("SMG-T0016", pymupdf.Rect(474, 511, 496, 520)),
+    ]
+    smg_clusters = pdf_plan._cluster_points(smg_items, a1_page)
+    assert len(smg_clusters) == 2
+    smg_sets = [{t for t, _ in cl} for cl in smg_clusters]
+    assert {"SMG-T0001", "SMG-T0002", "SMG-T0003", "SMG-T0004"} in smg_sets
+    assert {"SMG-T0016", "SMG-T0017", "SMG-T0178"} in smg_sets

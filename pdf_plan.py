@@ -1419,84 +1419,181 @@ def _readable_span_limits(
     items: list[tuple[str, pymupdf.Rect]],
     page_rect: pymupdf.Rect,
 ) -> tuple[float, float, float]:
-    """Compute tight regional (max_span_w, max_span_h, max_gap_dist) so Tree IDs stay large & sharp in Word.
+    """Compute label-anchored (max_span_w, max_span_h, max_gap_dist) so Tree IDs print large & sharp in Word.
 
-    Note: AutoCAD SHX `annot.rect` and RapidOCR boxes include ~2x padding (~9-10pt around ~4-5pt glyphs),
-    so we cap cluster span to <= 18% of page width (~1 building block) AND enforce a nearest-neighbor gap
-    limit (`max_gap_dist`) so trees across separate blocks/roads split into 2+ crisp close-up screenshots.
+    Crucially anchors limits to `med_h` (character height in PDF pt) rather than a `page_rect.width` floor,
+    so large A1 (`2384x1684 pt`) sheets like KNM / SMG zoom in 2x tighter than A3 (`1191x842 pt`) sheets
+    and keep the exact same bold readable font size across the 6.69-inch Word table column.
     """
     med_h = _estimate_label_height_pt(items)
-    label_cap_w = med_h * 22.0
-    label_cap_h = med_h * 18.0
-
-    max_span_w = min(page_rect.width * 0.18, max(label_cap_w, page_rect.width * 0.115))
-    max_span_h = min(page_rect.height * 0.20, max(label_cap_h, page_rect.height * 0.12))
-    page_diag = math.hypot(page_rect.width, page_rect.height)
-    max_gap_dist = min(max_span_w * 0.76, page_diag * 0.105)
+    max_span_w = min(page_rect.width * 0.13, max(med_h * 15.5, 85.0))
+    max_span_h = min(page_rect.height * 0.15, max(med_h * 12.0, 68.0))
+    max_gap_dist = min(max_span_w * 0.62, max(med_h * 9.5, 56.0))
     return max_span_w, max_span_h, max_gap_dist
+
+
+def _rect_center_xy(r: pymupdf.Rect) -> tuple[float, float]:
+    return ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0)
+
+
+def _cluster_internal_max_nn(cluster: list[tuple[str, pymupdf.Rect]]) -> float:
+    """Return the maximum nearest-neighbor distance among members of a multi-tree cluster."""
+    if len(cluster) <= 1:
+        return 0.0
+    centers = [_rect_center_xy(r) for _, r in cluster]
+    worst_nn = 0.0
+    for i, (xi, yi) in enumerate(centers):
+        nn = min(math.hypot(xi - xj, yi - yj) for j, (xj, yj) in enumerate(centers) if j != i)
+        if nn > worst_nn:
+            worst_nn = nn
+    return worst_nn
+
+
+def _cluster_pair_gap(
+    ca: list[tuple[str, pymupdf.Rect]],
+    cb: list[tuple[str, pymupdf.Rect]],
+) -> float:
+    """Minimum center-to-center distance between any tree in `ca` and any tree in `cb`."""
+    best = float("inf")
+    for _, ra in ca:
+        ax, ay = _rect_center_xy(ra)
+        for _, rb in cb:
+            bx, by = _rect_center_xy(rb)
+            d = math.hypot(ax - bx, ay - by)
+            if d < best:
+                best = d
+    return best
+
+
+def _can_merge_clusters(
+    ca: list[tuple[str, pymupdf.Rect]],
+    cb: list[tuple[str, pymupdf.Rect]],
+    *,
+    d_gap: float,
+    max_span_w: float,
+    max_span_h: float,
+    max_gap_dist: float,
+    med_h: float,
+) -> bool:
+    """Return True if merging `ca` and `cb` keeps the combined group compact without absorbing distant outliers."""
+    if d_gap > max_gap_dist:
+        return False
+    merged = ca + cb
+    span_w = max(r.x1 for _, r in merged) - min(r.x0 for _, r in merged)
+    span_h = max(r.y1 for _, r in merged) - min(r.y0 for _, r in merged)
+    if span_w > max_span_w or span_h > max_span_h:
+        return False
+
+    # Outlier protection (e.g. KNM-T0237 vs tight group KNM-T0201..T0204):
+    # Do not ruin a tightly-packed cluster's zoom level just to swallow a distant outlier!
+    min_outlier_floor = max(med_h * 5.0, 40.0)
+    if len(ca) >= 2 and len(cb) == 1:
+        if d_gap > max(_cluster_internal_max_nn(ca) * 2.35, min_outlier_floor):
+            return False
+    elif len(cb) >= 2 and len(ca) == 1:
+        if d_gap > max(_cluster_internal_max_nn(cb) * 2.35, min_outlier_floor):
+            return False
+    elif len(ca) >= 2 and len(cb) >= 2:
+        tighter_nn = min(_cluster_internal_max_nn(ca), _cluster_internal_max_nn(cb))
+        if d_gap > max(tighter_nn * 2.2, min_outlier_floor):
+            return False
+    return True
 
 
 def _cluster_points(
     items: list[tuple[str, pymupdf.Rect]],
     page_rect: pymupdf.Rect,
 ) -> list[list[tuple[str, pymupdf.Rect]]]:
-    """Group tree rects into tight regional clusters (both diameter-bounded AND gap-bounded).
+    """Partition trees into natural, high-zoom regional clusters using Closest-Pair Agglomerative Clustering.
 
-    Splits distant trees into 2, 3, or more zoomed-in regional crops so no single screenshot ever
-    zooms out across multiple distant blocks with unreadable Tree IDs.
+    Unlike greedy left-to-right seeding (which could steal SMG-T0017 & T0178 into Map 1 and leave adjacent
+    SMG-T0016 orphaned in Map 2), bottom-up closest-pair merging binds tight local neighbors (`T0016, T0017,
+    T0178`) together FIRST, isolates distant outliers (`KNM-T0237`), and polishes border assignments so every
+    Location Plan zooms in as tightly as possible.
     """
     if len(items) <= 1:
         return [items] if items else []
 
+    med_h = _estimate_label_height_pt(items)
     max_span_w, max_span_h, max_gap_dist = _readable_span_limits(items, page_rect)
 
-    # Sort spatially (left-to-right, top-to-bottom) for deterministic seeding
     indexed = sorted(
         items,
         key=lambda kv: ((kv[1].x0 + kv[1].x1) / 2.0, (kv[1].y0 + kv[1].y1) / 2.0),
     )
-    remaining = list(indexed)
-    clusters: list[list[tuple[str, pymupdf.Rect]]] = []
+    clusters: list[list[tuple[str, pymupdf.Rect]]] = [[it] for it in indexed]
 
-    while remaining:
-        seed = remaining.pop(0)
-        cluster = [seed]
-        min_x, max_x = seed[1].x0, seed[1].x1
-        min_y, max_y = seed[1].y0, seed[1].y1
-
-        # Iteratively absorb the nearest remaining tree ONLY IF:
-        # 1. Its distance to the nearest tree already in `cluster` <= `max_gap_dist` (no empty-block bridging), AND
-        # 2. The entire cluster bounding box remains strictly within `(max_span_w, max_span_h)`.
-        while True:
-            best_idx = -1
-            best_dist = float("inf")
-            for idx, (_tid, r) in enumerate(remaining):
-                n_min_x = min(min_x, r.x0)
-                n_max_x = max(max_x, r.x1)
-                n_min_y = min(min_y, r.y0)
-                n_max_y = max(max_y, r.y1)
-                if (n_max_x - n_min_x) > max_span_w or (n_max_y - n_min_y) > max_span_h:
+    # Stage 1: Bottom-up closest-pair agglomerative merging
+    while len(clusters) > 1:
+        best_pair: tuple[int, int] | None = None
+        best_score: tuple[float, float] = (float("inf"), float("inf"))
+        n_cl = len(clusters)
+        for i in range(n_cl):
+            for j in range(i + 1, n_cl):
+                d_gap = _cluster_pair_gap(clusters[i], clusters[j])
+                if not _can_merge_clusters(
+                    clusters[i],
+                    clusters[j],
+                    d_gap=d_gap,
+                    max_span_w=max_span_w,
+                    max_span_h=max_span_h,
+                    max_gap_dist=max_gap_dist,
+                    med_h=med_h,
+                ):
                     continue
-                rx = (r.x0 + r.x1) / 2.0
-                ry = (r.y0 + r.y1) / 2.0
-                nearest_member_d = min(
-                    math.hypot(rx - (mr.x0 + mr.x1) / 2.0, ry - (mr.y0 + mr.y1) / 2.0)
-                    for _, mr in cluster
+                merged = clusters[i] + clusters[j]
+                diag = math.hypot(
+                    max(r.x1 for _, r in merged) - min(r.x0 for _, r in merged),
+                    max(r.y1 for _, r in merged) - min(r.y0 for _, r in merged),
                 )
-                if nearest_member_d <= max_gap_dist and nearest_member_d < best_dist:
-                    best_dist = nearest_member_d
-                    best_idx = idx
-            if best_idx < 0:
+                score = (round(d_gap, 3), round(diag, 3))
+                if score < best_score:
+                    best_score = score
+                    best_pair = (i, j)
+        if best_pair is None:
+            break
+        bi, bj = best_pair
+        clusters[bi] = clusters[bi] + clusters[bj]
+        clusters.pop(bj)
+
+    # Stage 2: Border-tree reassignment refinement (ensures border trees sit with their true closest neighbors)
+    for _pass in range(8):
+        moved = False
+        for ci in range(len(clusters)):
+            if len(clusters[ci]) < 2:
+                continue
+            for m_idx, item in enumerate(list(clusters[ci])):
+                rest_ci = clusters[ci][:m_idx] + clusters[ci][m_idx + 1 :]
+                ix, iy = _rect_center_xy(item[1])
+                d_stay = min(math.hypot(ix - _rect_center_xy(r)[0], iy - _rect_center_xy(r)[1]) for _, r in rest_ci)
+                best_cj = -1
+                best_d_move = d_stay * 0.85
+                for cj in range(len(clusters)):
+                    if cj == ci:
+                        continue
+                    d_move = _cluster_pair_gap([item], clusters[cj])
+                    if d_move < best_d_move and _can_merge_clusters(
+                        [item],
+                        clusters[cj],
+                        d_gap=d_move,
+                        max_span_w=max_span_w,
+                        max_span_h=max_span_h,
+                        max_gap_dist=max_gap_dist,
+                        med_h=med_h,
+                    ):
+                        best_d_move = d_move
+                        best_cj = cj
+                if best_cj >= 0:
+                    clusters[ci] = rest_ci
+                    clusters[best_cj].append(item)
+                    moved = True
+                    break
+            if moved:
                 break
-            nxt = remaining.pop(best_idx)
-            cluster.append(nxt)
-            min_x = min(min_x, nxt[1].x0)
-            max_x = max(max_x, nxt[1].x1)
-            min_y = min(min_y, nxt[1].y0)
-            max_y = max(max_y, nxt[1].y1)
+        if not moved:
+            break
 
-        clusters.append(cluster)
-
+    clusters = [c for c in clusters if c]
     # Order clusters top-to-bottom, left-to-right
     clusters.sort(key=lambda c: (min(r.y0 for _, r in c), min(r.x0 for _, r in c)))
     return clusters
@@ -1506,7 +1603,7 @@ def _compute_crop_rect(
     cluster: list[tuple[str, pymupdf.Rect]],
     page_rect: pymupdf.Rect,
 ) -> pymupdf.Rect:
-    """Compute a zoomed-in regional crop rect showing surrounding building context while keeping Tree IDs large."""
+    """Compute a high-magnification regional crop rect anchored to label font size so Tree IDs stay large."""
     min_x = min(r.x0 for _, r in cluster)
     max_x = max(r.x1 for _, r in cluster)
     min_y = min(r.y0 for _, r in cluster)
@@ -1516,13 +1613,14 @@ def _compute_crop_rect(
     span_h = max_y - min_y
     med_h = _estimate_label_height_pt(cluster)
 
-    # Tight close-up window (~12.5%-16.5% of map width for single/pair trees) showing immediate block & road
-    min_crop_w = min(max(page_rect.width * 0.125, med_h * 16.0), max(page_rect.width * 0.165, 150.0))
-    min_crop_h = min(max(page_rect.height * 0.115, med_h * 12.0), max(page_rect.height * 0.155, 108.0))
+    # Anchor minimum crop window to label character height (`med_h * 12.5`) rather than page width,
+    # so large A1 maps zoom right in on the immediate building block instead of zooming out!
+    min_crop_w = min(page_rect.width * 0.125, max(med_h * 12.5, 96.0))
+    min_crop_h = min(page_rect.height * 0.115, max(med_h * 9.2, 70.0))
 
-    pad_x = max(span_w * 0.22, med_h * 4.5, page_rect.width * 0.032, 28.0)
-    pad_right = pad_x + max(med_h * 3.0, page_rect.width * 0.018, 16.0)
-    pad_y = max(span_h * 0.24, med_h * 4.0, page_rect.height * 0.035, 24.0)
+    pad_x = max(span_w * 0.18, med_h * 3.4, 20.0)
+    pad_right = pad_x + max(med_h * 2.6, 14.0)
+    pad_y = max(span_h * 0.20, med_h * 3.0, 16.0)
 
     x0 = min_x - pad_x
     x1 = max_x + pad_right
@@ -1878,7 +1976,7 @@ def extract_location_plans(
             page = doc[pno]
             for cluster in clusters:
                 crop_rect = _compute_crop_rect(cluster, prect)
-                scale = min(max(target_width_px / max(crop_rect.width, 1.0), 2.5), 14.0)
+                scale = min(max(target_width_px / max(crop_rect.width, 1.0), 2.5), 20.0)
                 mat = pymupdf.Matrix(scale, scale)
                 pix = page.get_pixmap(clip=crop_rect, matrix=mat, annots=False, alpha=False)
                 png_bytes = pix.tobytes("png")
