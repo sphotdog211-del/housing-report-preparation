@@ -56,6 +56,12 @@
         ? `<span class="pill ok">輸出資料夾：已連接</span>`
         : `<span class="pill">輸出資料夾：僅瀏覽器下載</span>`
     );
+    const ocr = src.ocr || {};
+    pills.push(
+      ocr.available
+        ? `<span class="pill ok">OCR 引擎：已就緒</span>`
+        : `<span class="pill err">OCR 引擎：${esc(ocr.reason || "未就緒")}</span>`
+    );
     $("sourcePills").innerHTML = pills.join("");
 
     // Populate recent dates datalist suggestions for the single date picker

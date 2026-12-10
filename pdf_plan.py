@@ -79,6 +79,23 @@ def _get_tesseract():
     return pytesseract
 
 
+def get_ocr_status() -> dict[str, object]:
+    """Return diagnostic status of pytesseract + tesseract binary."""
+    try:
+        import pytesseract  # noqa: F401
+    except ImportError:
+        return {"available": False, "reason": "未安裝 Python 套件 pytesseract"}
+    cmd = shutil.which("tesseract")
+    if not cmd:
+        for cand in _tesseract_off_path():
+            if cand.is_file():
+                cmd = str(cand)
+                break
+    if not cmd:
+        return {"available": False, "reason": "本機尚未安裝 Tesseract OCR 程式（tesseract.exe）"}
+    return {"available": True, "path": cmd, "reason": "已就緒"}
+
+
 def _normalize_ocr_tree_token(raw: str) -> str:
     """Fix common OCR digit/letter confusions inside tree numbers (e.g. T0O07 -> T0007)."""
     s = re.sub(r"[^A-Za-z0-9\-]", "", (raw or "").upper())

@@ -44,7 +44,7 @@ from docx_builder import (
     build_output_filename,
     inspect_existing_docx,
 )
-from pdf_plan import extract_location_plans
+from pdf_plan import extract_location_plans, get_ocr_status
 from portal_sdk import PortalIntegration
 
 APP_DIR = Path(__file__).resolve().parent
@@ -443,6 +443,7 @@ def create_app(
                     "tram_roots_ok": len(tram_ok_list),
                     "photo_root_ok": bool(cfg["photo_root"] and Path(cfg["photo_root"]).is_dir()),
                     "output_dir_ok": bool(cfg["output_dir"] and Path(cfg["output_dir"]).is_dir()),
+                    "ocr": get_ocr_status(),
                 },
                 "recent_dates": recent_dates,
             }
