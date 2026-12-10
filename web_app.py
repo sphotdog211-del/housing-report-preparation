@@ -35,6 +35,7 @@ from data_sources import (
     load_attendance_for_date,
     load_referrals_and_estates_multi,
     load_tram_tree_data_multi,
+    lookup_tram_tree,
     normalize_tree_id,
     scan_photo_folder,
     split_paths,
@@ -50,7 +51,7 @@ from portal_sdk import PortalIntegration
 APP_DIR = Path(__file__).resolve().parent
 APP_ID = "housing-report-preparation"
 APP_NAME = "Form 3 Routine Report"
-APP_VERSION = "v1.1"
+APP_VERSION = "v1.2"
 DEFAULT_PORT = 8768
 DEFAULT_TEMPLATE_PATH = APP_DIR / "templates_docx" / "TSC_Form_03_Blank_Template.docx"
 
@@ -288,7 +289,7 @@ def create_app(
                 tree_rows: list[dict[str, str]] = []
                 missing_in_tram: list[str] = []
                 for tid in tree_ids:
-                    info = tram_trees.get(tid)
+                    info = lookup_tram_tree(tram_trees, tid)
                     if info:
                         tree_rows.append(info)
                     else:
@@ -304,6 +305,14 @@ def create_app(
                         )
 
                 plan_res = extract_location_plans(pdf_paths, tree_ids)
+                diagnostics: list[str] = []
+                if tram_dirs:
+                    diagnostics.append(
+                        f"TRAM資料夾：{', '.join(d.name for d in tram_dirs)}（PDF {len(pdf_paths)} 份）"
+                    )
+                else:
+                    diagnostics.append(f"找不到 TRAM 屋邨資料夾（代號={estate_prefix or '無'}）")
+                diagnostics.extend(plan_res.diagnostics)
 
                 # Always build into job_out_dir for browser download
                 download_name = server_dest.name if server_dest else filename
@@ -346,6 +355,7 @@ def create_app(
                         "plan_crops": len(plan_res.crops),
                         "missing_in_tram": missing_in_tram,
                         "missing_in_pdf": plan_res.missing_trees,
+                        "pdf_diagnostics": diagnostics,
                         "saved_server_path": saved_server_path,
                         "note": overwrite_note,
                     }
@@ -513,9 +523,13 @@ def create_app(
             routine_count = 0
             for it in items:
                 tid = it.tree_id
-                ref_matches = referrals_by_tree.get(tid, []) if tid else []
-                photo_ks = photo_check.photo_ks_refs.get(tid, "")
-                tram_info = tram_trees.get(tid) if tid else None
+                ref_matches = (
+                    (referrals_by_tree.get(tid) or referrals_by_tree.get(tid.replace("/", "")) or [])
+                    if tid
+                    else []
+                )
+                photo_ks = photo_check.photo_ks_refs.get(tid, "") or photo_check.photo_ks_refs.get(tid.replace("/", ""), "")
+                tram_info = lookup_tram_tree(tram_trees, tid) if tid else None
 
                 if not it.is_pure_pruning:
                     category = "non_routine"

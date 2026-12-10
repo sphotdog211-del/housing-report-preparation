@@ -421,4 +421,100 @@ def test_ocr_discovery_and_tsv_without_pytesseract(tmp_path: Path, monkeypatch):
     assert ocr_info["reason"] == "已就緒"
 
 
+def test_hpmg_slash_prefix_tram_lookup_and_deep_pdf_scan(tmp_path: Path):
+    from data_sources import (
+        EstateInfo,
+        EstateRegistry,
+        collect_tram_pdfs_multi,
+        find_tram_estate_dir,
+        lookup_tram_tree,
+        parse_attendance_cell,
+    )
+
+    # Attendance parser preserves H/PMG-T0007, HPMG-T0007, and alphanumeric HTA1-T0012
+    p1 = parse_attendance_cell("H/PMG-T0007 修")
+    assert p1 is not None and p1.tree_id == "H/PMG-T0007" and p1.is_pure_pruning is True
+    p2 = parse_attendance_cell("HPMG-T0023 修")
+    assert p2 is not None and p2.tree_id == "HPMG-T0023" and p2.is_pure_pruning is True
+    p3 = parse_attendance_cell("HTA1-T0012 修")
+    assert p3 is not None and p3.tree_id == "HTA1-T0012" and p3.is_pure_pruning is True
+
+    # EstateRegistry resolves HPMG -> H/PMG
+    reg = EstateRegistry([EstateInfo("Po Ming Court (HAP)", "寶明苑", "H/PMG")])
+    assert reg.lookup(tree_id="HPMG-T0007") is not None
+    assert reg.lookup(tree_id="HPMG-T0007").prefix == "H/PMG"
+
+    # Windows TRAM folder named HPMG (no slash allowed on Windows) matches estates.csv code H/PMG
+    tram_root = tmp_path / "TRAM_2025"
+    deep_pdf = tram_root / "HPMG" / "Plan" / "2025" / "HPMG_Location_Drawing.PDF"
+    deep_pdf.parent.mkdir(parents=True)
+    deep_pdf.write_bytes(b"%PDF-1.4\n")
+
+    matched_dir = find_tram_estate_dir(tram_root, "H/PMG", estate_english="Po Ming Court (HAP)", estate_chinese="寶明苑")
+    assert matched_dir == tram_root / "HPMG"
+    pdfs = collect_tram_pdfs_multi([matched_dir])
+    assert pdfs == [deep_pdf]
+
+    # lookup_tram_tree bridges HPMG-T0007 <-> H/PMG-T0007 <-> PMG-T0007 and zero-padding
+    tram_trees = {
+        "H/PMG-T0007": {"tree_id": "H/PMG-T0007", "species": "Ficus", "dbh": "200", "height": "8", "crown_spread": "5"},
+        "PMG-T0023": {"tree_id": "PMG-T0023", "species": "Celtis", "dbh": "180", "height": "7", "crown_spread": "4"},
+        "HAHQ-T014": {"tree_id": "HAHQ-T014", "species": "Bauhinia", "dbh": "150", "height": "6", "crown_spread": "4"},
+    }
+    assert lookup_tram_tree(tram_trees, "HPMG-T0007")["species"] == "Ficus"
+    assert lookup_tram_tree(tram_trees, "HPMG-T0023")["species"] == "Celtis"
+    assert lookup_tram_tree(tram_trees, "HAHQ-T0014")["species"] == "Bauhinia"
+
+
+def test_title_block_text_does_not_skip_ocr_and_prefix_matching(tmp_path: Path, monkeypatch):
+    import pymupdf
+    import pdf_plan
+
+    # Create a PDF page whose only selectable text is CAD title-block tokens ('A1', 'P1', 'R0')
+    pdf_file = tmp_path / "STA_Tree_Location_Plan.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=842, height=595)
+    page.insert_text((700, 560), "Paper Size: A1  Rev R0  Phase P1", fontsize=10)
+    doc.save(pdf_file)
+    doc.close()
+
+    ocr_called = {"count": 0}
+
+    def fake_ocr(_pdf_path, _page, _pno):
+        ocr_called["count"] += 1
+        return [
+            ("STA-T0006", pymupdf.Rect(120, 120, 160, 132)),
+            ("H/PMG-T0007", pymupdf.Rect(220, 120, 270, 132)),
+            ("C0-T0020", pymupdf.Rect(320, 120, 360, 132)),
+            ("HAHO-T014", pymupdf.Rect(420, 120, 465, 132)),
+        ]
+
+    monkeypatch.setattr(pdf_plan, "_extract_page_labels_ocr", fake_ocr)
+    monkeypatch.setattr(pdf_plan, "_find_tesseract_bin", lambda: ("/usr/bin/tesseract", False))
+
+    res = pdf_plan.extract_location_plans(
+        [pdf_file],
+        ["STA-T0006", "HPMG-T0007", "CO-T0020", "HAHQ-T0014"],
+    )
+    assert ocr_called["count"] == 1
+    assert set(res.matched_trees) == {"STA-T0006", "HPMG-T0007", "CO-T0020", "HAHQ-T0014"}
+    assert res.missing_trees == []
+    assert len(res.crops) >= 1
+    assert any("OCR=4" in d for d in res.diagnostics)
+
+    # Empty OCR pass must NOT poison the disk cache
+    monkeypatch.undo()
+    cache_file = pdf_plan._ocr_cache_path(pdf_file, 0)
+    cache_file.unlink(missing_ok=True)
+    monkeypatch.setattr(pdf_plan, "_find_tesseract_bin", lambda: ("/usr/bin/tesseract", False))
+    monkeypatch.setattr(pdf_plan, "_run_tiled_ocr_pass", lambda *_a, **_kw: [])
+    doc2 = pymupdf.open(pdf_file)
+    try:
+        assert pdf_plan._extract_page_labels_ocr(pdf_file, doc2[0], 0) == []
+        assert not cache_file.exists()
+    finally:
+        doc2.close()
+
+
+
 

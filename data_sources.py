@@ -27,7 +27,7 @@ from typing import Any
 
 import openpyxl
 
-TREE_ID_RE = re.compile(r"\b([A-Z]{2,6}-[A-Z]\d{3,5})\b", re.IGNORECASE)
+TREE_ID_RE = re.compile(r"\b([A-Z][A-Z0-9]{0,5}(?:/[A-Z0-9]{1,5})?-[A-Z]\d{2,5})\b", re.IGNORECASE)
 KS_REF_RE = re.compile(r"\b(KS\d{3,6})\b", re.IGNORECASE)
 DATE_IN_NAME_RE = re.compile(r"(20\d{6})")
 
@@ -246,7 +246,11 @@ class EstateRegistry:
         self._by_chi: dict[str, EstateInfo] = {}
         for item in self.items:
             if item.prefix:
-                self._by_prefix[item.prefix.upper()] = item
+                p_up = item.prefix.upper()
+                self._by_prefix[p_up] = item
+                p_noslash = p_up.replace("/", "")
+                if p_noslash:
+                    self._by_prefix.setdefault(p_noslash, item)
             if item.english_name:
                 self._by_eng[_norm_key(item.english_name)] = item
             if item.chinese_name:
@@ -267,6 +271,9 @@ class EstateRegistry:
             prefix = tree_id.split("-", 1)[0].strip().upper()
             if prefix in self._by_prefix:
                 return self._by_prefix[prefix]
+            p_noslash = prefix.replace("/", "")
+            if p_noslash in self._by_prefix:
+                return self._by_prefix[p_noslash]
         return None
 
 
@@ -363,7 +370,7 @@ def load_referral_and_estates(
                 pic = str(row[5]).strip() if len(row) > 5 and row[5] is not None else ""
                 if not eng or not prefix or eng.lower() in ("estate", "english name"):
                     continue
-                if not re.match(r"^[A-Z0-9]{1,8}$", prefix):
+                if not re.match(r"^[A-Z0-9/]{1,10}$", prefix):
                     continue
                 estates.append(
                     EstateInfo(
@@ -592,13 +599,25 @@ def load_estates_csv(csv_path: Path | None = None) -> list[EstateInfo]:
 
 
 def _code_variants(estate_prefix: str) -> list[str]:
-    """Return folder-safe code variants, e.g. 'H/HC' -> ['H/HC', 'H-HC', 'H_HC', 'HC']."""
+    """Return folder-safe code variants, e.g. 'H/PMG' -> ['H/PMG', 'HPMG', 'H-PMG', 'H_PMG', 'H PMG', 'PMG']."""
     raw = (estate_prefix or "").strip().upper()
     if not raw:
         return []
     variants = [raw]
     if "/" in raw:
-        variants.extend([raw.replace("/", "-"), raw.replace("/", "_"), raw.replace("/", " "), raw.split("/")[-1]])
+        variants.extend(
+            [
+                raw.replace("/", ""),
+                raw.replace("/", "-"),
+                raw.replace("/", "_"),
+                raw.replace("/", " "),
+                raw.split("/")[-1],
+            ]
+        )
+    elif raw.startswith("H") and len(raw) >= 3:
+        # Handle folders named H-PMG / H_PMG / PMG when prefix came from HPMG
+        tail = raw[1:]
+        variants.extend([f"H/{tail}", f"H-{tail}", f"H_{tail}"])
     return list(dict.fromkeys(v for v in variants if v))
 
 
@@ -615,7 +634,7 @@ def _folder_matches_estate(
     name_u = name.upper()
     name_norm = _norm_key(name)
 
-    # 1. Exact code match (e.g. 'CSWE', 'CO', 'H-HC')
+    # 1. Exact code match (e.g. 'CSWE', 'CO', 'H-HC', 'HPMG')
     for code in code_variants:
         if name_u == code:
             return 1
@@ -685,17 +704,26 @@ def find_tram_estate_dir(
     return best_path
 
 
-def _find_tram_excel_recursive(tram_estate_dir: Path) -> Path | None:
-    """Find export_report_*.xlsx (or any .xlsx) inside estate dir or its immediate subfolders."""
-    direct = find_latest_excel(tram_estate_dir, keyword="export_report") or find_latest_excel(tram_estate_dir)
-    if direct:
-        return direct
-    for sub in sorted(tram_estate_dir.iterdir(), key=lambda p: p.name):
-        if sub.is_dir() and not sub.name.startswith("."):
-            found = find_latest_excel(sub, keyword="export_report") or find_latest_excel(sub)
-            if found:
-                return found
-    return None
+def _find_tram_excel_recursive(tram_estate_dir: Path, max_depth: int = 3) -> Path | None:
+    """Find export_report_*.xlsx (or any .xlsx) inside estate dir or subfolders (BFS up to max_depth)."""
+    queue: list[tuple[Path, int]] = [(tram_estate_dir, 0)]
+    fallback: Path | None = None
+    while queue:
+        cur, depth = queue.pop(0)
+        found_export = find_latest_excel(cur, keyword="export_report")
+        if found_export:
+            return found_export
+        if fallback is None:
+            fallback = find_latest_excel(cur)
+        if depth < max_depth:
+            try:
+                children = sorted(cur.iterdir(), key=lambda p: p.name)
+            except OSError:
+                continue
+            for sub in children:
+                if sub.is_dir() and not sub.name.startswith(".") and not sub.name.startswith("~"):
+                    queue.append((sub, depth + 1))
+    return fallback
 
 
 def load_tram_tree_data(tram_estate_dir: Path) -> dict[str, dict[str, str]]:
@@ -932,18 +960,63 @@ def load_tram_tree_data_multi(estate_dirs: list[Path]) -> dict[str, dict[str, st
     return merged
 
 
-def collect_tram_pdfs_multi(estate_dirs: list[Path]) -> list[Path]:
-    """Collect PDFs across multiple TRAM estate directories (including immediate subfolders) in priority order."""
+def _tree_suffix_key(tree_id: str) -> tuple[str, int] | None:
+    m = re.search(r"(?:^|-)([A-Z])0*(\d+)$", normalize_tree_id(tree_id))
+    if not m:
+        return None
+    return (m.group(1), int(m.group(2)))
+
+
+def lookup_tram_tree(tram_trees: dict[str, dict[str, str]], tree_id: str) -> dict[str, str] | None:
+    """Look up a tree record in an estate's TRAM dict with slash and zero-padding tolerance.
+
+    Handles mismatches such as:
+    - Attendance 'HPMG-T0007' vs TRAM 'H/PMG-T0007' or 'PMG-T0007'
+    - Attendance 'HAHQ-T0014' vs TRAM 'HAHQ-T014'
+    """
+    tid = normalize_tree_id(tree_id)
+    if not tid or not tram_trees:
+        return None
+    if tid in tram_trees:
+        return tram_trees[tid]
+    tid_noslash = tid.replace("/", "")
+    for k, v in tram_trees.items():
+        if k.replace("/", "") == tid_noslash:
+            return {**v, "tree_id": v.get("tree_id") or tid}
+    target_suf = _tree_suffix_key(tid)
+    if target_suf is not None:
+        matches = [v for k, v in tram_trees.items() if _tree_suffix_key(k) == target_suf]
+        if len(matches) == 1:
+            return {**matches[0], "tree_id": matches[0].get("tree_id") or tid}
+    return None
+
+
+def collect_tram_pdfs_multi(estate_dirs: list[Path], max_depth: int = 3) -> list[Path]:
+    """Collect PDFs across multiple TRAM estate directories (BFS up to max_depth) in priority order."""
     pdfs: list[Path] = []
     seen: set[str] = set()
     for d in estate_dirs:
         if not d.is_dir():
             continue
-        direct = sorted(d.glob("*.pdf"))
-        nested = sorted(p for sub in d.iterdir() if sub.is_dir() and not sub.name.startswith(".") for p in sub.glob("*.pdf"))
-        for p in direct + nested:
-            key = str(p.resolve())
-            if key not in seen:
-                seen.add(key)
-                pdfs.append(p)
+        queue: list[tuple[Path, int]] = [(d, 0)]
+        while queue:
+            cur, depth = queue.pop(0)
+            try:
+                children = sorted(cur.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            subdirs: list[Path] = []
+            for child in children:
+                if child.name.startswith(".") or child.name.startswith("~"):
+                    continue
+                if child.is_file() and child.suffix.lower() == ".pdf":
+                    key = str(child.resolve())
+                    if key not in seen:
+                        seen.add(key)
+                        pdfs.append(child)
+                elif child.is_dir() and depth < max_depth:
+                    subdirs.append(child)
+            for sub in subdirs:
+                queue.append((sub, depth + 1))
     return pdfs
+

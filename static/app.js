@@ -253,6 +253,10 @@
         if (r.missing_in_tram?.length) warns.push(`TRAM 缺資料：${r.missing_in_tram.join(", ")}`);
         if (r.missing_in_pdf?.length) warns.push(`PDF 找不到樹號：${r.missing_in_pdf.join(", ")}`);
         if (r.note) warns.push(r.note);
+        const diagLine =
+          (r.missing_in_pdf?.length || r.missing_in_tram?.length) && r.pdf_diagnostics?.length
+            ? `<div class="estate-sub" style="color:#64748b;">診斷：${esc(r.pdf_diagnostics.join(" ｜ "))}</div>`
+            : "";
         const dlUrl = `./api/jobs/${encodeURIComponent(jobId)}/download/${encodeURIComponent(r.filename)}`;
         return `
           <div class="job-item ok">
@@ -261,6 +265,7 @@
               （${r.tree_count} 棵樹・Location Plan ${r.plan_crops} 張）
               ${r.saved_server_path ? `<div class="estate-sub">已存入內網：${esc(r.saved_server_path)}</div>` : ""}
               ${warns.length ? `<div class="estate-sub" style="color:#92400e;">⚠ ${esc(warns.join(" ｜ "))}</div>` : ""}
+              ${diagLine}
             </div>
             <a class="btn btn-outline" href="${dlUrl}">下載 .docx</a>
           </div>`;
