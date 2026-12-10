@@ -56,7 +56,7 @@ from referral_verifier import (
 APP_DIR = Path(__file__).resolve().parent
 APP_ID = "housing-report-preparation"
 APP_NAME = "Form 3 Routine Report"
-APP_VERSION = "v1.5"
+APP_VERSION = "v1.6"
 DEFAULT_PORT = 8768
 DEFAULT_TEMPLATE_PATH = APP_DIR / "templates_docx" / "TSC_Form_03_Blank_Template.docx"
 
@@ -493,16 +493,23 @@ def create_app(
         except ValueError:
             return jsonify({"error": "日期格式錯誤，請使用 YYYY-MM-DD"}), 400
 
+        t_start = time.monotonic()
         cfg = load_settings()
         ref_files = find_latest_excels_multi(cfg["referral_path"], keyword="referral")
         att_file = find_latest_excel(cfg["attendance_path"], keyword="attendance") or find_latest_excel(cfg["attendance_path"])
         if not att_file:
             return jsonify({"error": "尚未設定或找不到每日工作 Excel（ALL attendance GA.xlsx）"}), 400
 
+        t_ref0 = time.monotonic()
         referrals_by_tree, registry = load_referrals_and_estates_multi(ref_files)
+        t_ref_s = time.monotonic() - t_ref0
+
         ref_folder_index = ReferralCaseFolderIndex(cfg["referral_case_roots"])
 
+        t_att0 = time.monotonic()
         attendance = load_attendance_for_date(att_file, target_date)
+        t_att_s = time.monotonic() - t_att0
+
         tram_roots_raw = cfg["tram_root"]
         photo_root = Path(cfg["photo_root"]) if cfg["photo_root"] else None
         output_dir = Path(cfg["output_dir"]) if cfg["output_dir"] else None
@@ -515,6 +522,10 @@ def create_app(
             "ignored_via_word": 0,
             "newly_recorded": 0,
         }
+        word_deadline = time.monotonic() + 20.0
+        t_photo_s = 0.0
+        t_tram_s = 0.0
+        t_word_s = 0.0
 
         estates_out: list[dict[str, Any]] = []
         for raw_estate, items in attendance.items():
@@ -530,9 +541,12 @@ def create_app(
 
             # Pre-scan photo folder to get staff_done_mark & KSxxxx refs
             pure_pruning_ids = [it.tree_id for it in items if it.is_pure_pruning and it.tree_id]
+            tp0 = time.monotonic()
             photo_check = scan_photo_folder(photo_root, target_date, estate_chi, pure_pruning_ids)
+            t_photo_s += time.monotonic() - tp0
 
             # Load TRAM tree data & PDF availability across all configured TRAM roots (priority order)
+            tt0 = time.monotonic()
             tram_dirs = find_tram_estate_dirs(
                 tram_roots_raw,
                 estate_prefix,
@@ -542,6 +556,7 @@ def create_app(
             tram_trees = load_tram_tree_data_multi(tram_dirs) if tram_dirs else {}
             pdf_paths = collect_tram_pdfs_multi(tram_dirs) if tram_dirs else []
             pdf_files = [p.name for p in pdf_paths]
+            t_tram_s += time.monotonic() - tt0
 
             classified_trees: list[dict[str, Any]] = []
             routine_count = 0
@@ -561,6 +576,7 @@ def create_app(
                     reason = it.non_routine_reason
                     default_selected = False
                 else:
+                    tw0 = time.monotonic()
                     eval_res = evaluate_tree_referrals(
                         tree_id=tid,
                         ref_matches=ref_matches,
@@ -568,7 +584,9 @@ def create_app(
                         folder_index=ref_folder_index,
                         store=completed_store,
                         detected_by=user,
+                        deadline=word_deadline,
                     )
+                    t_word_s += time.monotonic() - tw0
                     ignored_refs = eval_res.ignored_referrals
                     verify_stats["newly_recorded"] += eval_res.newly_recorded_count
                     for ig in ignored_refs:
@@ -658,6 +676,22 @@ def create_app(
                 }
             )
 
+        t_total_s = time.monotonic() - t_start
+        timings = {
+            "total_s": round(t_total_s, 2),
+            "referral_excel_s": round(t_ref_s, 2),
+            "attendance_s": round(t_att_s, 2),
+            "photo_s": round(t_photo_s, 2),
+            "tram_s": round(t_tram_s, 2),
+            "word_verify_s": round(t_word_s, 2),
+        }
+        print(
+            f"[inspect] {date_str} estates={len(estates_out)} total={timings['total_s']}s "
+            f"(ref_xlsx={timings['referral_excel_s']}s, att={timings['attendance_s']}s, "
+            f"tram={timings['tram_s']}s, photo={timings['photo_s']}s, word={timings['word_verify_s']}s)",
+            flush=True,
+        )
+
         return jsonify(
             {
                 "date": date_str,
@@ -668,6 +702,7 @@ def create_app(
                     **verify_stats,
                     "total_cached_count": completed_store.count(),
                 },
+                "timings": timings,
                 "estates": estates_out,
             }
         )

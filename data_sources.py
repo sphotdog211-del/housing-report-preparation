@@ -21,6 +21,8 @@ import os
 import re
 import shutil
 import tempfile
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -31,6 +33,55 @@ import openpyxl
 TREE_ID_RE = re.compile(r"\b([A-Z][A-Z0-9]{0,5}(?:/[A-Z0-9]{1,5})?-[A-Z]\d{2,5})\b", re.IGNORECASE)
 KS_REF_RE = re.compile(r"\b(KS\d{3,6})\b", re.IGNORECASE)
 DATE_IN_NAME_RE = re.compile(r"(20\d{6})")
+
+_CACHE_LOCK = threading.Lock()
+_REFERRAL_XLSX_CACHE: dict[tuple[str, int, int], tuple[dict[str, list["ReferralRecord"]], "EstateRegistry"]] = {}
+_TRAM_XLSX_CACHE: dict[tuple[str, int, int], dict[str, dict[str, str]]] = {}
+_TRAM_TREE_CACHE: dict[tuple[str, int], tuple[float, list[tuple[Path, int]], list[tuple[int, str, Path]]]] = {}
+_TRAM_TREE_TTL_S = 60.0
+
+_SKIP_NON_ESTATE_SUBDIRS = (
+    "photo",
+    "photos",
+    "image",
+    "images",
+    "pic",
+    "pics",
+    "相片",
+    "照片",
+    "backup",
+    "archive",
+    "temp",
+    "tmp",
+    "recycle",
+)
+_ESTATE_LEAF_HINTS = ("estate", "court", "garden", "邨", "苑")
+
+
+def _is_skippable_photo_subdir(name: str) -> bool:
+    low = name.strip().lower()
+    return any(kw == low or kw in low for kw in _SKIP_NON_ESTATE_SUBDIRS)
+
+
+def _looks_like_estate_leaf(name: str) -> bool:
+    """Return True if folder name already represents a specific estate (so we don't crawl inside it for other estates)."""
+    low = name.strip().lower()
+    if any(h in low for h in _ESTATE_LEAF_HINTS):
+        return True
+    # Pure estate code folder like 'CSWE', 'CO', 'HPMG', 'H-HC' (not region 'KE'/'KWS')
+    u = name.strip().upper()
+    if u not in ("KE", "KWS", "KW", "HK", "NT", "TRAM", "PDF", "CAD", "PLAN", "PLANS", "EXCEL", "DATA"):
+        if re.fullmatch(r"[A-Z]{2,6}(?:[-_][A-Z0-9]{1,4})?", u) and not re.fullmatch(r"20\d{2}", u):
+            return True
+    return False
+
+
+def _file_sig(path: Path) -> tuple[str, int, int] | None:
+    try:
+        st = path.stat()
+        return (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 # Mitigation keywords that disqualify a tree from being a Routine (pure 修) case
 NON_PRUNING_KEYWORDS = (
@@ -305,7 +356,13 @@ class EstateRegistry:
 def load_referral_and_estates(
     xlsx_path: Path,
 ) -> tuple[dict[str, list[ReferralRecord]], EstateRegistry]:
-    """Load Referral SummaryTable ('總' sheet) and estate map ('KE, KWS 分佈')."""
+    """Load Referral SummaryTable ('總' sheet) and estate map ('KE, KWS 分佈'), cached by mtime+size."""
+    sig = _file_sig(xlsx_path)
+    if sig is not None:
+        with _CACHE_LOCK:
+            cached = _REFERRAL_XLSX_CACHE.get(sig)
+            if cached is not None:
+                return cached
     wb, tmp_path = _load_workbook_readonly_copy(xlsx_path)
     referrals_by_tree: dict[str, list[ReferralRecord]] = {}
     estates: list[EstateInfo] = []
@@ -424,7 +481,13 @@ def load_referral_and_estates(
         wb.close()
         tmp_path.unlink(missing_ok=True)
 
-    return referrals_by_tree, EstateRegistry(estates)
+    result = (referrals_by_tree, EstateRegistry(estates))
+    if sig is not None:
+        with _CACHE_LOCK:
+            if len(_REFERRAL_XLSX_CACHE) > 16:
+                _REFERRAL_XLSX_CACHE.clear()
+            _REFERRAL_XLSX_CACHE[sig] = result
+    return result
 
 
 def parse_attendance_cell(raw_text: str) -> AttendanceTreeItem | None:
@@ -735,6 +798,64 @@ def _folder_matches_estate(
     return (0, 0.0)
 
 
+def _scan_tram_dir_tree(tram_root: Path, max_depth: int = 4) -> list[tuple[int, str, Path]]:
+    """Walk tram_root once using os.scandir() (pruning photo/leaf estate subtrees) with mtime-validated 60s TTL cache."""
+    try:
+        root_key = (str(tram_root.resolve()), max_depth)
+    except OSError:
+        return []
+
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _TRAM_TREE_CACHE.get(root_key)
+    if cached is not None:
+        ts, container_mtimes, items = cached
+        if (now - ts) < _TRAM_TREE_TTL_S:
+            still_valid = True
+            for cpath, old_mt in container_mtimes:
+                try:
+                    if cpath.stat().st_mtime_ns != old_mt:
+                        still_valid = False
+                        break
+                except OSError:
+                    still_valid = False
+                    break
+            if still_valid:
+                return items
+
+    collected: list[tuple[int, str, Path]] = []
+    container_mtimes: list[tuple[Path, int]] = []
+    queue: list[tuple[Path, int]] = [(tram_root, 0)]
+    while queue:
+        cur_dir, depth = queue.pop(0)
+        if depth >= max_depth:
+            continue
+        try:
+            container_mtimes.append((cur_dir, cur_dir.stat().st_mtime_ns))
+            with os.scandir(cur_dir) as it:
+                entries = sorted(
+                    (e for e in it if not e.name.startswith(".") and e.is_dir(follow_symlinks=False)),
+                    key=lambda e: e.name,
+                )
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            if _is_skippable_photo_subdir(name):
+                continue
+            p = Path(entry.path)
+            collected.append((depth + 1, name, p))
+            # Never waste SMB calls crawling inside another estate's leaf folder
+            if depth + 1 < max_depth and not _looks_like_estate_leaf(name):
+                queue.append((p, depth + 1))
+
+    with _CACHE_LOCK:
+        if len(_TRAM_TREE_CACHE) > 32:
+            _TRAM_TREE_CACHE.clear()
+        _TRAM_TREE_CACHE[root_key] = (now, container_mtimes, collected)
+    return collected
+
+
 def find_tram_estate_dir(
     tram_root: Path,
     estate_prefix: str,
@@ -754,55 +875,54 @@ def find_tram_estate_dir(
     best_rank: tuple[int, float, int] = (999, 0.0, 999)
     best_path: Path | None = None
 
-    queue: list[tuple[Path, int]] = [(tram_root, 0)]
-    while queue:
-        cur_dir, depth = queue.pop(0)
-        if depth >= max_depth:
-            continue
-        try:
-            children = sorted(cur_dir.iterdir(), key=lambda p: p.name)
-        except OSError:
-            continue
-        for child in children:
-            if not child.is_dir() or child.name.startswith("."):
-                continue
-            score, ratio = _folder_matches_estate(
-                child.name,
-                codes,
-                eng_norm,
-                chi_clean,
-                eng_raw=estate_english,
-            )
-            if score > 0:
-                rank = (score, -ratio, depth + 1)
-                if rank < best_rank:
-                    best_rank = rank
-                    best_path = child
-            elif depth + 1 < max_depth:
-                queue.append((child, depth + 1))
+    for depth, name, child in _scan_tram_dir_tree(tram_root, max_depth=max_depth):
+        score, ratio = _folder_matches_estate(
+            name,
+            codes,
+            eng_norm,
+            chi_clean,
+            eng_raw=estate_english,
+        )
+        if score > 0:
+            rank = (score, -ratio, depth)
+            if rank < best_rank:
+                best_rank = rank
+                best_path = child
 
     return best_path
 
 
 def _find_tram_excel_candidates(tram_estate_dir: Path, max_depth: int = 3) -> list[Path]:
-    """Collect candidate .xlsx/.xlsm files under tram_estate_dir ordered by TRAM inventory priority."""
-    found: list[Path] = []
+    """Collect candidate .xlsx/.xlsm files under tram_estate_dir using os.scandir() ordered by TRAM inventory priority."""
+    found: list[tuple[Path, float]] = []
     queue: list[tuple[Path, int]] = [(tram_estate_dir, 0)]
     while queue:
         cur, depth = queue.pop(0)
         try:
-            children = sorted(cur.iterdir(), key=lambda p: p.name.lower())
+            with os.scandir(cur) as it:
+                entries = sorted(it, key=lambda e: e.name.lower())
         except OSError:
             continue
-        for child in children:
-            if child.name.startswith(".") or child.name.startswith("~"):
+        for entry in entries:
+            name = entry.name
+            if name.startswith(".") or name.startswith("~"):
                 continue
-            if child.is_file() and child.suffix.lower() in (".xlsx", ".xlsm"):
-                found.append(child)
-            elif child.is_dir() and depth < max_depth:
-                queue.append((child, depth + 1))
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+                is_file = entry.is_file(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_file and name.lower().endswith((".xlsx", ".xlsm")):
+                try:
+                    mtime = entry.stat(follow_symlinks=False).st_mtime
+                except OSError:
+                    mtime = 0.0
+                found.append((Path(entry.path), mtime))
+            elif is_dir and depth < max_depth and not _is_skippable_photo_subdir(name):
+                queue.append((Path(entry.path), depth + 1))
 
-    def _sort_key(p: Path) -> tuple[int, int, float]:
+    def _sort_key(item: tuple[Path, float]) -> tuple[int, int, float]:
+        p, mtime = item
         name_l = p.name.lower()
         parent_l = p.parent.name.lower()
         if "export_report" in name_l:
@@ -813,14 +933,10 @@ def _find_tram_excel_candidates(tram_estate_dir: Path, max_depth: int = 3) -> li
             tier = 2
         m = DATE_IN_NAME_RE.search(p.name)
         date_num = int(m.group(1)) if m else 0
-        try:
-            mtime = p.stat().st_mtime
-        except OSError:
-            mtime = 0.0
         return (tier, -date_num, -mtime)
 
     found.sort(key=_sort_key)
-    return found
+    return [p for p, _ in found]
 
 
 def _find_tram_excel_recursive(tram_estate_dir: Path, max_depth: int = 3) -> Path | None:
@@ -830,7 +946,14 @@ def _find_tram_excel_recursive(tram_estate_dir: Path, max_depth: int = 3) -> Pat
 
 
 def _parse_tram_excel_file(xlsx_path: Path) -> dict[str, dict[str, str]]:
-    """Parse Tree No / Species / DBH / Height / Crown Spread from a single TRAM workbook."""
+    """Parse Tree No / Species / DBH / Height / Crown Spread from a single TRAM workbook (cached by mtime+size)."""
+    sig = _file_sig(xlsx_path)
+    if sig is not None:
+        with _CACHE_LOCK:
+            cached = _TRAM_XLSX_CACHE.get(sig)
+            if cached is not None:
+                return cached
+
     wb, tmp_path = _load_workbook_readonly_copy(xlsx_path)
     trees: dict[str, dict[str, str]] = {}
     try:
@@ -887,6 +1010,12 @@ def _parse_tram_excel_file(xlsx_path: Path) -> dict[str, dict[str, str]]:
     finally:
         wb.close()
         tmp_path.unlink(missing_ok=True)
+
+    if sig is not None:
+        with _CACHE_LOCK:
+            if len(_TRAM_XLSX_CACHE) > 64:
+                _TRAM_XLSX_CACHE.clear()
+            _TRAM_XLSX_CACHE[sig] = trees
     return trees
 
 
@@ -1111,7 +1240,7 @@ def lookup_tram_tree(tram_trees: dict[str, dict[str, str]], tree_id: str) -> dic
 
 
 def collect_tram_pdfs_multi(estate_dirs: list[Path], max_depth: int = 3) -> list[Path]:
-    """Collect PDFs across multiple TRAM estate directories (BFS up to max_depth) in priority order."""
+    """Collect PDFs across multiple TRAM estate directories (BFS up to max_depth) using os.scandir()."""
     pdfs: list[Path] = []
     seen: set[str] = set()
     for d in estate_dirs:
@@ -1121,20 +1250,28 @@ def collect_tram_pdfs_multi(estate_dirs: list[Path], max_depth: int = 3) -> list
         while queue:
             cur, depth = queue.pop(0)
             try:
-                children = sorted(cur.iterdir(), key=lambda p: p.name.lower())
+                with os.scandir(cur) as it:
+                    entries = sorted(it, key=lambda e: e.name.lower())
             except OSError:
                 continue
             subdirs: list[Path] = []
-            for child in children:
-                if child.name.startswith(".") or child.name.startswith("~"):
+            for entry in entries:
+                name = entry.name
+                if name.startswith(".") or name.startswith("~"):
                     continue
-                if child.is_file() and child.suffix.lower() == ".pdf":
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    is_file = entry.is_file(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_file and name.lower().endswith(".pdf"):
+                    child = Path(entry.path)
                     key = str(child.resolve())
                     if key not in seen:
                         seen.add(key)
                         pdfs.append(child)
-                elif child.is_dir() and depth < max_depth:
-                    subdirs.append(child)
+                elif is_dir and depth < max_depth and not _is_skippable_photo_subdir(name):
+                    subdirs.append(Path(entry.path))
             for sub in subdirs:
                 queue.append((sub, depth + 1))
     return pdfs

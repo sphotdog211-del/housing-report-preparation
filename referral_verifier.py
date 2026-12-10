@@ -360,40 +360,98 @@ def inspect_referral_docx(docx_path: Path) -> dict[str, dict[str, Any]]:
 # ── Referral Case Folder Indexer (#Referral List) ────────────────────────────
 
 
+_REF_ROOT_SCAN_LOCK = threading.Lock()
+_REF_ROOT_SCAN_CACHE: dict[str, tuple[float, int, list[tuple[str, bool, Path]]]] = {}
+_REF_ROOT_TTL_S = 60.0
+_SKIP_DOCX_SUBDIRS = ("photo", "photos", "image", "images", "pic", "pics", "相片", "照片", "backup", "old")
+
+
+def _scan_ref_root_entries(root: Path) -> list[tuple[str, bool, Path]]:
+    """Scan one '#Referral List' root using os.scandir() (zero per-item stat() calls) with 60s TTL cache."""
+    try:
+        st = root.stat()
+        root_mtime = st.st_mtime_ns
+        root_key = str(root.resolve())
+    except OSError:
+        return []
+
+    now = time.monotonic()
+    with _REF_ROOT_SCAN_LOCK:
+        cached = _REF_ROOT_SCAN_CACHE.get(root_key)
+        if cached is not None:
+            ts, old_mtime, items = cached
+            if old_mtime == root_mtime and (now - ts) < _REF_ROOT_TTL_S:
+                return items
+
+    items: list[tuple[str, bool, Path]] = []
+    try:
+        with os.scandir(root) as it:
+            for entry in it:
+                name = entry.name.strip()
+                if not name or name.startswith(".") or name.startswith("~$"):
+                    continue
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    is_file = entry.is_file(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
+                    items.append((name, True, Path(entry.path)))
+                elif is_file and name.lower().endswith(".docx"):
+                    items.append((name, False, Path(entry.path)))
+    except OSError:
+        return []
+
+    with _REF_ROOT_SCAN_LOCK:
+        if len(_REF_ROOT_SCAN_CACHE) > 16:
+            _REF_ROOT_SCAN_CACHE.clear()
+        _REF_ROOT_SCAN_CACHE[root_key] = (now, root_mtime, items)
+    return items
+
+
 def _collect_docx_in_dir(case_dir: Path, max_depth: int = 3) -> list[Path]:
-    """Collect non-temp .docx files under case_dir (up to max_depth), prioritizing finished reports."""
-    found: list[Path] = []
+    """Collect non-temp .docx files under case_dir (up to max_depth) using os.scandir(), prioritizing finished reports."""
+    found: list[tuple[Path, float]] = []
     queue: list[tuple[Path, int]] = [(case_dir, 0)]
     while queue:
         cur, depth = queue.pop(0)
         try:
-            children = list(cur.iterdir())
+            with os.scandir(cur) as it:
+                entries = list(it)
         except OSError:
             continue
-        for child in children:
-            name = child.name
+        for entry in entries:
+            name = entry.name
             if name.startswith(".") or name.startswith("~$"):
                 continue
-            if child.is_file() and child.suffix.lower() == ".docx":
-                found.append(child)
-            elif child.is_dir() and depth + 1 < max_depth:
-                queue.append((child, depth + 1))
+            try:
+                is_file = entry.is_file(follow_symlinks=False)
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_file and name.lower().endswith(".docx"):
+                try:
+                    mtime = entry.stat(follow_symlinks=False).st_mtime
+                except OSError:
+                    mtime = 0.0
+                found.append((Path(entry.path), mtime))
+            elif is_dir and depth + 1 < max_depth:
+                low = name.lower()
+                if not any(kw == low or kw in low for kw in _SKIP_DOCX_SUBDIRS):
+                    queue.append((Path(entry.path), depth + 1))
 
-    def _sort_key(p: Path) -> tuple[int, float]:
+    def _sort_key(item: tuple[Path, float]) -> tuple[int, float]:
+        p, mtime = item
         low = str(p).lower()
         hint_score = 1 if any(h in low for h in COMPLETION_PATH_HINTS) else 0
-        try:
-            mtime = p.stat().st_mtime
-        except OSError:
-            mtime = 0.0
         return (hint_score, mtime)
 
     found.sort(key=_sort_key, reverse=True)
-    return found
+    return [p for p, _ in found]
 
 
 class ReferralCaseFolderIndex:
-    """Fast per-request index of one or more '#Referral List' root directories."""
+    """Lazy, cached index of one or more '#Referral List' root directories."""
 
     def __init__(self, roots_raw: str = ""):
         self.roots: list[Path] = [Path(p) for p in split_paths(roots_raw)]
@@ -403,40 +461,37 @@ class ReferralCaseFolderIndex:
         self._all_dirs: list[tuple[str, str, Path]] = []  # (upper_name, norm_name, path)
         self._all_direct_docx: list[tuple[str, Path]] = []  # (upper_name, path)
         self._doc_scan_cache: dict[str, dict[str, dict[str, Any]]] = {}
-        self._build_index()
+        self._built: bool = False
 
     @property
     def has_roots(self) -> bool:
         return len(self.valid_roots) > 0
 
-    def _build_index(self) -> None:
+    def _ensure_built(self) -> None:
+        if self._built:
+            return
+        self._built = True
         for root in self.valid_roots:
-            try:
-                children = list(root.iterdir())
-            except OSError:
-                continue
-            for child in children:
-                name = child.name.strip()
-                if not name or name.startswith(".") or name.startswith("~$"):
-                    continue
+            for name, is_dir, p in _scan_ref_root_entries(root):
                 upper = name.upper()
-                if child.is_dir():
-                    self._all_dirs.append((upper, _norm_key(name), child))
+                if is_dir:
+                    self._all_dirs.append((upper, _norm_key(name), p))
                     m = LEADING_ITEM_RE.match(name)
                     if m:
                         for k in _item_lookup_keys(m.group(1)):
-                            self._dirs_by_item.setdefault(k, []).append(child)
-                elif child.is_file() and child.suffix.lower() == ".docx":
-                    self._all_direct_docx.append((upper, child))
-                    m = LEADING_ITEM_RE.match(child.stem)
+                            self._dirs_by_item.setdefault(k, []).append(p)
+                else:
+                    self._all_direct_docx.append((upper, p))
+                    m = LEADING_ITEM_RE.match(p.stem)
                     if m:
                         for k in _item_lookup_keys(m.group(1)):
-                            self._files_by_item.setdefault(k, []).append(child)
+                            self._files_by_item.setdefault(k, []).append(p)
 
     def find_candidate_docx_files(self, rec: ReferralRecord) -> list[Path]:
         """Locate candidate .docx files for a ReferralRecord using Item No. (and Case No. fallback)."""
         if not self.valid_roots:
             return []
+        self._ensure_built()
 
         matched_dirs: list[Path] = []
         matched_files: list[Path] = []
@@ -918,6 +973,7 @@ def evaluate_tree_referrals(
     folder_index: ReferralCaseFolderIndex | None,
     store: CompletedReferralStore | None,
     detected_by: str = "",
+    deadline: float | None = None,
 ) -> ReferralEvalResult:
     """Evaluate all Excel Referral matches for one tree against a target work date."""
     res = ReferralEvalResult()
@@ -1002,39 +1058,45 @@ def evaluate_tree_referrals(
         # Layer 3: On-demand scan of Referral Case Word (.docx) under #Referral List
         word_match: dict[str, Any] | None = None
         if folder_index and folder_index.has_roots:
-            candidates = folder_index.find_candidate_docx_files(rec)
-            for doc_path in candidates:
-                scanned_trees = folder_index.scan_docx_cached(doc_path)
-                if not scanned_trees:
-                    continue
-                if tid in scanned_trees:
-                    word_match = scanned_trees[tid]
-                    # Persist ALL trees with After photos discovered in this confirmed Referral Word
-                    if store is not None:
-                        batch: list[dict[str, Any]] = []
-                        for found_tid, info in scanned_trees.items():
-                            k = make_referral_entry_key(rec.item_no, rec.case_no, found_tid)
-                            if not k:
-                                continue
-                            batch.append(
-                                {
-                                    "key": k,
-                                    "item_no": rec.item_no,
-                                    "case_no": rec.case_no,
-                                    "estate": rec.estate,
-                                    "tree_id": found_tid,
-                                    "completion_date": info.get("completion_date", ""),
-                                    "doc_name": info.get("doc_name", doc_path.name),
-                                    "doc_path": info.get("doc_path", str(doc_path)),
-                                    "doc_mtime": info.get("doc_mtime", ""),
-                                    "doc_mtime_date": info.get("doc_mtime_date", ""),
-                                    "source": "word_after_photo",
-                                    "detected_at": _now_str(),
-                                    "detected_by": detected_by,
-                                }
-                            )
-                        res.newly_recorded_count += store.record_many(batch)
-                    break
+            if deadline is not None and time.monotonic() > deadline:
+                res.uncertain_notes.append(f"{label}：內網 Word 檢查逾時略過，請重新讀取或人工確認")
+            else:
+                candidates = folder_index.find_candidate_docx_files(rec)
+                for doc_path in candidates:
+                    if deadline is not None and time.monotonic() > deadline:
+                        res.uncertain_notes.append(f"{label}：內網 Word 檢查逾時略過，請重新讀取或人工確認")
+                        break
+                    scanned_trees = folder_index.scan_docx_cached(doc_path)
+                    if not scanned_trees:
+                        continue
+                    if tid in scanned_trees:
+                        word_match = scanned_trees[tid]
+                        # Persist ALL trees with After photos discovered in this confirmed Referral Word
+                        if store is not None:
+                            batch: list[dict[str, Any]] = []
+                            for found_tid, info in scanned_trees.items():
+                                k = make_referral_entry_key(rec.item_no, rec.case_no, found_tid)
+                                if not k:
+                                    continue
+                                batch.append(
+                                    {
+                                        "key": k,
+                                        "item_no": rec.item_no,
+                                        "case_no": rec.case_no,
+                                        "estate": rec.estate,
+                                        "tree_id": found_tid,
+                                        "completion_date": info.get("completion_date", ""),
+                                        "doc_name": info.get("doc_name", doc_path.name),
+                                        "doc_path": info.get("doc_path", str(doc_path)),
+                                        "doc_mtime": info.get("doc_mtime", ""),
+                                        "doc_mtime_date": info.get("doc_mtime_date", ""),
+                                        "source": "word_after_photo",
+                                        "detected_at": _now_str(),
+                                        "detected_by": detected_by,
+                                    }
+                                )
+                            res.newly_recorded_count += store.record_many(batch)
+                        break
 
         if word_match is not None:
             w_date = parse_date_flexible(word_match.get("completion_date", ""))

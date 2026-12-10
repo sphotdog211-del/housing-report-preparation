@@ -236,37 +236,76 @@
     }).join("");
   }
 
+  let activeInspectAbort = null;
+
   async function doInspect() {
     const d = $("workDate").value;
     if (!d) return;
+    if (activeInspectAbort) {
+      try { activeInspectAbort.abort(); } catch (_) {}
+    }
+    const controller = new AbortController();
+    activeInspectAbort = controller;
+    const timeoutId = setTimeout(() => controller.abort("timeout"), 90000);
+
     $("inspectAlert").classList.add("hidden");
     if ($("inspectVerifyNote")) $("inspectVerifyNote").classList.add("hidden");
     $("estatesContainer").innerHTML = `<div class="card">正在讀取 ${esc(d)} 的工作表、Referral 表、Word 完工相片與 TRAM 資料…</div>`;
-    const res = await fetch(`./api/inspect?date=${encodeURIComponent(d)}`, {
-      headers: { "X-Requested-With": "fetch" },
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      $("inspectAlert").textContent = apiErrorMsg(res, data, "讀取失敗");
+    try {
+      const res = await fetch(`./api/inspect?date=${encodeURIComponent(d)}`, {
+        headers: { "X-Requested-With": "fetch" },
+        signal: controller.signal,
+      });
+      const rawText = await res.text();
+      let data = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch (_) {
+        data = { error: `伺服器回傳非 JSON 回應（HTTP ${res.status}），請確認服務是否正常運作` };
+      }
+      if (!res.ok) {
+        $("inspectAlert").textContent = apiErrorMsg(res, data, `讀取失敗（HTTP ${res.status}）`);
+        $("inspectAlert").classList.remove("hidden");
+        $("estatesContainer").innerHTML = "";
+        return;
+      }
+      const rv = data.referral_verification || {};
+      if (typeof rv.total_cached_count === "number") {
+        updateCompletedRefCount(rv.total_cached_count);
+      }
+      const totalIgnored = (rv.ignored_via_excel || 0) + (rv.ignored_via_cache || 0) + (rv.ignored_via_word || 0);
+      const tm = data.timings || {};
+      if ($("inspectVerifyNote") && (totalIgnored > 0 || (rv.newly_recorded || 0) > 0 || tm.total_s >= 5)) {
+        const parts = [];
+        if (rv.ignored_via_excel > 0) parts.push(`Excel 已標記完工 ${rv.ignored_via_excel} 筆`);
+        if (rv.ignored_via_cache > 0) parts.push(`已完工名單自動略過 ${rv.ignored_via_cache} 筆`);
+        if (rv.ignored_via_word > 0) parts.push(`即時掃描 Word After 相片略過 ${rv.ignored_via_word} 筆`);
+        if (rv.newly_recorded > 0) parts.push(`本次新寫入忽略名單 ${rv.newly_recorded} 筆`);
+        const timingStr = typeof tm.total_s === "number"
+          ? `（耗時 ${tm.total_s}s：Ref表 ${tm.referral_excel_s ?? 0}s・TRAM ${tm.tram_s ?? 0}s・Word ${tm.word_verify_s ?? 0}s）`
+          : "";
+        $("inspectVerifyNote").textContent =
+          (parts.length ? `Referral 完工交叉核對結果：${parts.join(" ｜ ")}` : "讀取完成") + timingStr;
+        $("inspectVerifyNote").classList.remove("hidden");
+      }
+      renderEstates(data);
+    } catch (err) {
+      if (controller.signal.aborted && controller.signal.reason !== "timeout") {
+        return; // Superseded by a newer date selection
+      }
+      const msg =
+        controller.signal.reason === "timeout"
+          ? "讀取逾時（超過 90 秒）：內網磁碟（\\diskstation）回應過慢或某路徑卡住，請稍後重試或聯絡管理員檢查後台 Console 耗時紀錄。"
+          : `讀取失敗：${err && err.message ? err.message : String(err)}`;
+      $("inspectAlert").textContent = msg;
       $("inspectAlert").classList.remove("hidden");
       $("estatesContainer").innerHTML = "";
-      return;
+    } finally {
+      clearTimeout(timeoutId);
+      if (activeInspectAbort === controller) {
+        activeInspectAbort = null;
+      }
     }
-    const rv = data.referral_verification || {};
-    if (typeof rv.total_cached_count === "number") {
-      updateCompletedRefCount(rv.total_cached_count);
-    }
-    const totalIgnored = (rv.ignored_via_excel || 0) + (rv.ignored_via_cache || 0) + (rv.ignored_via_word || 0);
-    if ($("inspectVerifyNote") && (totalIgnored > 0 || (rv.newly_recorded || 0) > 0)) {
-      const parts = [];
-      if (rv.ignored_via_excel > 0) parts.push(`Excel 已標記完工 ${rv.ignored_via_excel} 筆`);
-      if (rv.ignored_via_cache > 0) parts.push(`已完工名單自動略過 ${rv.ignored_via_cache} 筆`);
-      if (rv.ignored_via_word > 0) parts.push(`即時掃描 Word After 相片略過 ${rv.ignored_via_word} 筆`);
-      if (rv.newly_recorded > 0) parts.push(`本次新寫入忽略名單 ${rv.newly_recorded} 筆`);
-      $("inspectVerifyNote").textContent = `Referral 完工交叉核對結果：${parts.join(" ｜ ")}`;
-      $("inspectVerifyNote").classList.remove("hidden");
-    }
-    renderEstates(data);
   }
 
   async function pollJob(jobId) {
