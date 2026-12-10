@@ -11,8 +11,8 @@
   - 支援 `\\diskstation\Photo\Tree Maintenance\GA\<YYYY-MM月>\<YYYYMMDD>\<中文邨名[ 同事簡寫]>\<TreeID 修[ KSxxxx]>`。
   - 自動識別屋邨資料夾尾端的同事完成簡寫（如 `油塘邨 R` → 提示「相片資料夾已標記完成（R）」），以及子資料夾 `KSxxxx`（Referral 編號）與缺漏樹號。
 - **AutoCAD PDF 位置圖截圖 ＋ 可手動微調 Word 紅箭頭**：
-  - 直接讀取 AutoCAD PDF 內的 SHX 座標（支援 `CO-T0006`、`T0061` 省略前綴、`HAHQ-T014` 補零差異與多張圖面自動挑選）。
-  - 自動分群高解析度裁切並貼入 `Location Plan:` 表格，於目標樹位插入 **Word 原生可拖曳紅色箭頭**。
+  - 三層自動辨識：優先讀取 AutoCAD SHX 註解與 PDF 原生文字，缺少文字時自動隔離 CAD 樹號圖層（OCG，如 `AIR-TUC-TREE NUMBER` / `Tree Text`）並以離線深度學習 **RapidOCR (PP-OCRv4 ONNX)** 高解析度切塊識別（免裝 `tesseract.exe`，Tesseract 保留為備援），支援 `CO-T0006`、`T0061` 省略前綴、`HAHQ-T014` 補零、`H/PMG` 斜線差異與自動濾除縮圖 Key Plan 重複標籤。
+  - 依樹號字高自動計算直徑上限分群（避免超大型屋邨連鎖串併成看不清的大總圖），以 `2200px` 高解析度裁切並貼入 `Location Plan:` 表格，於目標樹位插入 **Word 原生可拖曳紅色箭頭**。
 - **單一資料夾防覆蓋保護**：
   - 輸出前自動檢測目標 `.docx` 與 Word 鎖定檔（`~$...docx`）。
   - 只要檔案內已貼入照片或已填寫病徵／工項，即強制保護不可覆蓋；並記錄最後生成同事與時間，避免多人重複操作或覆蓋成品。

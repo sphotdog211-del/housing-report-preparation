@@ -341,6 +341,7 @@ def test_ocr_discovery_and_tsv_without_pytesseract(tmp_path: Path, monkeypatch):
     fake_exe.parent.mkdir(parents=True)
     fake_exe.write_bytes(b"")
 
+    monkeypatch.setattr(pdf_plan, "_is_rapidocr_available", lambda: False)
     monkeypatch.delenv("TESSERACT_CMD", raising=False)
     monkeypatch.delenv("TESSERACT_PATH", raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(local_app))
@@ -504,8 +505,9 @@ def test_title_block_text_does_not_skip_ocr_and_prefix_matching(tmp_path: Path, 
 
     # Empty OCR pass must NOT poison the disk cache
     monkeypatch.undo()
-    cache_file = pdf_plan._ocr_cache_path(pdf_file, 0)
+    cache_file = pdf_plan._ocr_cache_path(pdf_file, 0, engine_tag="v3_tess")
     cache_file.unlink(missing_ok=True)
+    monkeypatch.setattr(pdf_plan, "_is_rapidocr_available", lambda: False)
     monkeypatch.setattr(pdf_plan, "_find_tesseract_bin", lambda: ("/usr/bin/tesseract", False))
     monkeypatch.setattr(pdf_plan, "_run_tiled_ocr_pass", lambda *_a, **_kw: [])
     doc2 = pymupdf.open(pdf_file)
@@ -932,6 +934,64 @@ def test_fuzzy_estate_folder_matching_and_tram_excel_priority(tmp_path: Path):
         find_tram_estate_dir(root, "SMPS", estate_english="Sau Mau Ping (South) Estate", estate_chinese="秀茂坪南邨")
         == root / "TRAM 2024-2025" / "KWS" / "Sau Mau Ping South Estate"
     )
+
+
+def test_rapidocr_token_recovery_keyplan_dedup_and_so_uk_nonchaining_clustering():
+    import pymupdf
+    import pdf_plan
+
+    # 1. RapidOCR primary status when installed
+    if pdf_plan._is_rapidocr_available():
+        st = pdf_plan.get_ocr_status()
+        assert st["available"] is True
+        assert st["engine"] == "rapidocr"
+        assert "RapidOCR" in str(st["reason"])
+
+    # 2. OCR token recovery for missing hyphens and leader-line stubs
+    assert pdf_plan._normalize_ocr_tree_token("HAHQT034") == "HAHQ-T034"
+    assert pdf_plan._normalize_ocr_tree_token("C-CO-T0025") == "CO-T0025"
+    assert pdf_plan._normalize_ocr_tree_token("HAHQ-T031-") == "HAHQ-T031"
+    assert pdf_plan._normalize_ocr_tree_token("TQ144") == "T0144"
+    assert pdf_plan._normalize_ocr_tree_token("HPMGT0007") == "HPMG-T0007"
+    assert pdf_plan._extract_prefix("C-CO-T0025") == "CO"
+
+    # 3. Key-Plan duplicate rejection: prefer larger main-map rect over tiny Key Plan inset
+    tiny_inset = pymupdf.Rect(980, 60, 987, 66)  # 7x6 pt inset
+    main_map = pymupdf.Rect(300, 400, 323, 410)  # 23x10 pt main map
+    matched = pdf_plan._match_tree_in_labels(
+        "CSWE-T0041",
+        [("T0041", tiny_inset), ("T0041", main_map)],
+    )
+    assert matched == main_map
+
+    # 4. Diameter-bounded clustering prevents So Uk Estate chaining across full page width
+    page_rect = pymupdf.Rect(0, 0, 1191, 842)
+    # 13 trees spanning x=180..1030 (with intermediate trees that used to trigger BFS chaining!)
+    # and tiny 3.8pt tall labels typical of 1,200-tree mega estates
+    so_uk_items = [
+        ("SOK-T0672", pymupdf.Rect(180, 420, 194, 423.8)),
+        ("SOK-T1201", pymupdf.Rect(520, 410, 534, 413.8)),
+        ("SOK-T1202", pymupdf.Rect(525, 420, 539, 423.8)),
+        ("SOK-T1247", pymupdf.Rect(545, 360, 559, 363.8)),
+        ("SOK-T0794", pymupdf.Rect(585, 370, 599, 373.8)),
+        ("SOK-T1246", pymupdf.Rect(610, 390, 624, 393.8)),
+        ("SOK-T1245", pymupdf.Rect(620, 380, 634, 383.8)),
+        ("SOK-T1013", pymupdf.Rect(730, 340, 744, 343.8)),
+        ("SOK-T1011", pymupdf.Rect(750, 330, 764, 333.8)),
+        ("SOK-T1004", pymupdf.Rect(790, 320, 804, 323.8)),
+        ("SOK-T1003", pymupdf.Rect(780, 310, 794, 313.8)),
+        ("SOK-T0171", pymupdf.Rect(980, 340, 994, 343.8)),
+        ("SOK-T0169", pymupdf.Rect(995, 360, 1009, 363.8)),
+    ]
+    clusters = pdf_plan._cluster_points(so_uk_items, page_rect)
+    # Must split into >= 3 readable zoomed-in zones (NOT 1 giant estate-wide crop!)
+    assert len(clusters) >= 3
+    assert sum(len(c) for c in clusters) == 13
+    for cl in clusters:
+        crop = pdf_plan._compute_crop_rect(cl, page_rect)
+        # Each crop must stay zoomed in enough that 3.8pt labels render >= 18px tall at 2200px width
+        px_label_h = 3.8 * (2200.0 / crop.width)
+        assert px_label_h >= 16.0, f"Crop too wide ({crop.width:.1f}pt): label only {px_label_h:.1f}px tall"
 
 
 

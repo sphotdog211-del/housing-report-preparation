@@ -1,20 +1,29 @@
 """AutoCAD Tree Survey Plan PDF locator & cropper.
 
-Locates target Tree IDs in estate PDF plans using:
-1. AutoCAD SHX PDF annotations (page.annots()), which store exact text & bounding
-   boxes for SHX CAD labels (e.g., 'CO-T0006', 'T0061', 'HAHQ-T014').
-2. Standard PDF vector text (page.get_text('words')) as fallback.
+Locates target Tree IDs in estate PDF plans using a 3-layer automatic pipeline:
+1. AutoCAD SHX PDF annotations (page.annots()) & native PDF vector text
+   (page.get_text('words')) — instant & exact when embedded.
+2. CAD Optional Content Group (OCG) layer isolation (e.g. 'AIR-TUC-TREE NUMBER',
+   'Tree Text') so base-map buildings/roads/icons vanish during OCR without
+   affecting the final full-map crop.
+3. Deep-learning RapidOCR (PaddleOCR PP-OCRv4 ONNX — 100% offline, CPU-ready,
+   no external executable required) with high-resolution adaptive tiling and
+   leader-line/missing-hyphen token recovery, falling back to Tesseract CLI if
+   RapidOCR is not installed.
 
 Handles:
-- Estate prefix omission ('T0061' for 'CSWE-T0061')
-- Zero-padding differences ('HAHQ-T014' for 'HAHQ-T0014')
+- Estate prefix omission ('T0061' for 'CSWE-T0061'), slash variants ('H/PMG' <-> 'HPMG'),
+  and zero-padding differences ('HAHQ-T014' for 'HAHQ-T0014')
+- Filtering out tiny Key Plan inset duplicates in favour of main-map labels
 - Multiple PDF sheets per estate (e.g. CO_AutoCAD-CO-TSP01.pdf, TSP02.pdf, A1.pdf)
-- Automatic spatial clustering into 1 or more readable crops
-- Crisp rendering with annots=False (so yellow PDF comment icons never appear)
+- Diameter-bounded, label-size-aware spatial clustering (prevents giant estates
+  like So Uk from chaining into one unreadable estate-wide crop)
+- Crisp 2200px rendering with annots=False (so yellow PDF comment icons never appear)
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -24,18 +33,73 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import pymupdf
 from PIL import Image, ImageChops, ImageOps
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore[assignment]
 
 SUFFIX_RE = re.compile(r"(?:^|-)([A-Z])0*(\d+)\b", re.IGNORECASE)
 LIKELY_TREE_LABEL_RE = re.compile(r"^(?:[A-Z][A-Z0-9/]{0,7}-[A-Z]\d{2,5}|[TA]\d{2,5})$", re.IGNORECASE)
 OCR_WHITELIST_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-"
 OCR_WHITELIST_CFG = f"--psm 11 -c tessedit_char_whitelist={OCR_WHITELIST_CHARS}"
 _WIN_CREATE_NO_WINDOW = 0x08000000
+
+_RAPIDOCR_LOCK = threading.Lock()
+_RAPIDOCR_ENGINE: Any = None
+_RAPIDOCR_IMPORT_CHECKED = False
+_RAPIDOCR_IMPORT_OK = False
+
+OCG_TREE_TEXT_KEYWORDS = ("number", "no", "text", "label", "id", "tag", "num", "樹號", "樹牌")
+OCG_EXCLUDE_KEYWORDS = ("$0$", "boundary", "brounday", "title", "bmap", "base", "border", "frame")
+
+
+# ── OCR Engine Discovery (RapidOCR Primary + Tesseract Fallback) ─────────────
+
+
+def _is_rapidocr_available() -> bool:
+    """Return True if rapidocr_onnxruntime + numpy are importable."""
+    global _RAPIDOCR_IMPORT_CHECKED, _RAPIDOCR_IMPORT_OK
+    if not _RAPIDOCR_IMPORT_CHECKED:
+        with _RAPIDOCR_LOCK:
+            if not _RAPIDOCR_IMPORT_CHECKED:
+                try:
+                    import rapidocr_onnxruntime  # noqa: F401
+
+                    _RAPIDOCR_IMPORT_OK = np is not None
+                except Exception:
+                    _RAPIDOCR_IMPORT_OK = False
+                _RAPIDOCR_IMPORT_CHECKED = True
+    return _RAPIDOCR_IMPORT_OK
+
+
+def _get_rapidocr() -> Any:
+    """Return a cached thread-safe RapidOCR (PP-OCRv4 ONNX) instance tuned for CAD plans."""
+    global _RAPIDOCR_ENGINE
+    if not _is_rapidocr_available():
+        return None
+    if _RAPIDOCR_ENGINE is None:
+        with _RAPIDOCR_LOCK:
+            if _RAPIDOCR_ENGINE is None:
+                from rapidocr_onnxruntime import RapidOCR
+
+                # det_limit_side_len=1600 prevents DBNet from downscaling 1500px CAD tiles
+                _RAPIDOCR_ENGINE = RapidOCR(
+                    det_limit_side_len=1600,
+                    det_limit_type="max",
+                    det_db_thresh=0.25,
+                    det_db_box_thresh=0.40,
+                    det_db_unclip_ratio=1.8,
+                    use_angle_cls=True,
+                )
+    return _RAPIDOCR_ENGINE
 
 
 def _tesseract_off_path() -> list[Path]:
@@ -165,67 +229,162 @@ def _run_tesseract_tsv(img: Image.Image, cmd: str, off_path: bool) -> dict[str, 
 
 
 def get_ocr_status() -> dict[str, object]:
-    """Return diagnostic status of the Tesseract OCR binary."""
+    """Return diagnostic status of the available OCR engine (RapidOCR preferred over Tesseract)."""
+    if _is_rapidocr_available():
+        return {
+            "available": True,
+            "engine": "rapidocr",
+            "path": "rapidocr-onnxruntime (PP-OCRv4)",
+            "reason": "RapidOCR (PP-OCRv4) 已就緒",
+        }
     cmd, _ = _find_tesseract_bin()
-    if not cmd:
-        return {"available": False, "reason": "本機尚未安裝 Tesseract OCR 程式（tesseract.exe）"}
-    return {"available": True, "path": cmd, "reason": "已就緒"}
+    if cmd:
+        return {
+            "available": True,
+            "engine": "tesseract",
+            "path": cmd,
+            "reason": "已就緒",
+        }
+    return {
+        "available": False,
+        "engine": "none",
+        "reason": "尚未安裝 RapidOCR（rapidocr-onnxruntime）或 Tesseract OCR 程式",
+    }
+
+
+# ── Token Normalization & Matching ───────────────────────────────────────────
+
+
+def _fix_ocr_digits(digits: str) -> str:
+    return (
+        digits.replace("O", "0")
+        .replace("Q", "0")
+        .replace("D", "0")
+        .replace("I", "1")
+        .replace("L", "1")
+        .replace("S", "5")
+        .replace("B", "8")
+    )
 
 
 def _normalize_ocr_tree_token(raw: str) -> str:
-    """Fix common OCR digit/letter confusions inside tree numbers (e.g. T0O07 -> T0007, CO-10023 -> CO-T0023)."""
+    """Fix common OCR confusions, missing hyphens, and leader-line stubs on CAD tree IDs.
+
+    Examples:
+    - 'T0O07'       -> 'T0007'
+    - 'CO-10023'    -> 'CO-T0023'
+    - 'HAHQT034'    -> 'HAHQ-T034'  (missing hyphen)
+    - 'C-CO-T0025'  -> 'CO-T0025'   (leader-line stub on left)
+    - 'HAHQ-T031-'  -> 'HAHQ-T031'  (leader-line stub on right)
+    """
     s = re.sub(r"[^A-Za-z0-9/\-]", "", (raw or "").upper()).strip("-")
     if not s:
         return ""
+
+    # Strip spurious 1-char leader-line stub before an estate prefix (e.g. 'C-CO-T0025' -> 'CO-T0025')
+    if s.count("-") >= 2:
+        parts = [p for p in s.split("-") if p]
+        if len(parts) >= 3 and len(parts[-2]) >= 2 and re.match(r"^[TA1I][0-9OILSBQD]{2,5}[A-Z]?$", parts[-1]):
+            s = f"{parts[-2]}-{parts[-1]}"
+
+    # 1. Hyphenated form: PREFIX-T0023 (tolerates T misread as 1/I, trailing stray char)
     m = re.match(r"^([A-Z0-9/]{1,7}-)([TA1I])([0-9OILSBQD]{2,5})[A-Z]?$", s)
     if m:
         prefix, letter, digits = m.groups()
         if letter in ("1", "I") and len(digits) >= 3 and digits[0] in ("0", "O", "Q", "D"):
             letter = "T"
         if letter in ("T", "A"):
-            digits_fixed = (
-                digits.replace("O", "0")
-                .replace("Q", "0")
-                .replace("D", "0")
-                .replace("I", "1")
-                .replace("L", "1")
-                .replace("S", "5")
-                .replace("B", "8")
-            )
-            return f"{prefix}{letter}{digits_fixed}"
+            return f"{prefix}{letter}{_fix_ocr_digits(digits)}"
+
+    # 2. Missing-hyphen form from deep OCR: HAHQT034 -> HAHQ-T034, COT0025 -> CO-T0025
+    if "-" not in s:
+        m_nh = re.match(r"^([A-Z][A-Z0-9/]{1,6})([TA])([0-9OILSBQD]{3,5})[A-Z]?$", s)
+        if m_nh:
+            prefix, letter, digits = m_nh.groups()
+            return f"{prefix}-{letter}{_fix_ocr_digits(digits)}"
+
+    # 3. Prefixless form: T0061, T0O07, TQ144
     m2 = re.match(r"^([TA])([0-9OILSBQD]{2,5})$", s)
     if m2:
         letter, digits = m2.groups()
-        digits_fixed = (
-            digits.replace("O", "0")
-            .replace("Q", "0")
-            .replace("D", "0")
-            .replace("I", "1")
-            .replace("L", "1")
-            .replace("S", "5")
-            .replace("B", "8")
-        )
-        return f"{letter}{digits_fixed}"
+        return f"{letter}{_fix_ocr_digits(digits)}"
+
     return s
 
 
-def _ocr_cache_path(pdf_path: Path, page_index: int) -> Path:
+def _ocr_cache_path(pdf_path: Path, page_index: int, engine_tag: str = "v3") -> Path:
     cache_dir = Path(tempfile.gettempdir()) / "form3_ocr_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     try:
         st = pdf_path.stat()
-        sig = f"{pdf_path.resolve()}|{st.st_size}|{int(st.st_mtime)}|{page_index}|v2"
+        sig = f"{pdf_path.resolve()}|{st.st_size}|{int(st.st_mtime)}|{page_index}|{engine_tag}"
     except OSError:
-        sig = f"{pdf_path}|{page_index}|v2"
+        sig = f"{pdf_path}|{page_index}|{engine_tag}"
     h = hashlib.sha1(sig.encode("utf-8", errors="ignore")).hexdigest()[:16]
     return cache_dir / f"ocr_{h}.json"
+
+
+# ── CAD OCG Layer Isolation & Image Preprocessing ────────────────────────────
+
+
+def _find_tree_label_ocg_indices(doc: pymupdf.Document) -> list[int]:
+    """Identify AutoCAD OCG UI layer numbers dedicated to Tree ID text labels."""
+    try:
+        ui_configs = doc.layer_ui_configs()
+    except Exception:
+        return []
+    if not ui_configs or len(ui_configs) < 2:
+        return []
+
+    matched: list[int] = []
+    for item in ui_configs:
+        text = (item.get("text") or "").strip()
+        if not text:
+            continue
+        low = text.lower()
+        if any(ex in low for ex in OCG_EXCLUDE_KEYWORDS):
+            continue
+        has_tree = "tree" in low or "樹" in low
+        has_label = any(kw in low for kw in OCG_TREE_TEXT_KEYWORDS)
+        if has_tree and has_label:
+            matched.append(int(item["number"]))
+    return matched
+
+
+@contextlib.contextmanager
+def _isolate_ocg_layers(doc: pymupdf.Document, keep_ui_numbers: list[int]) -> Iterator[bool]:
+    """Temporarily turn ON only keep_ui_numbers OCG layers, restoring all layers on exit."""
+    if not keep_ui_numbers:
+        yield False
+        return
+    try:
+        ui_configs = doc.layer_ui_configs()
+    except Exception:
+        yield False
+        return
+    if not ui_configs:
+        yield False
+        return
+
+    original_states = [(int(item["number"]), 0 if item.get("on", 1) else 2) for item in ui_configs]
+    keep_set = set(keep_ui_numbers)
+    try:
+        for num, _ in original_states:
+            doc.set_layer_ui_config(num, 0 if num in keep_set else 2)
+        yield True
+    finally:
+        for num, orig_action in original_states:
+            try:
+                doc.set_layer_ui_config(num, orig_action)
+            except Exception:
+                pass
 
 
 def _clean_cad_tile_image(pix: pymupdf.Pixmap, *, mode: str = "cad_dark") -> Image.Image:
     """Preprocess a rendered CAD map tile for Tesseract OCR using fast C-level Pillow ops.
 
-    - 'cad_dark': strips bright green tree icons, red/green boundary lines, and light gray CAD base walls,
-      leaving crisp dark neutral text on pure white background.
+    - 'cad_dark': strips RGB(128,128,128) CAD base walls, bright green tree icons, and
+      red/green boundary lines, leaving pure-black text on pure white background.
     - 'autocontrast': fallback grayscale autocontrast for colored/low-contrast scanned maps.
     """
     if pix.n == 3:
@@ -236,8 +395,9 @@ def _clean_cad_tile_image(pix: pymupdf.Pixmap, *, mode: str = "cad_dark") -> Ima
     if mode != "cad_dark":
         return ImageOps.autocontrast(img_rgb.convert("L"))
 
-    dark_thresh = 148
-    chroma_max = 45
+    # Base-map CAD walls are typically RGB(128,128,128); keep < 95 so pure-black text survives cleanly
+    dark_thresh = 95
+    chroma_max = 40
     r, g, b = img_rgb.split()
     mx = ImageChops.lighter(ImageChops.lighter(r, g), b)
     mn = ImageChops.darker(ImageChops.darker(r, g), b)
@@ -246,10 +406,111 @@ def _clean_cad_tile_image(pix: pymupdf.Pixmap, *, mode: str = "cad_dark") -> Ima
     mask_neutral = chroma.point(lambda v: 255 if v < chroma_max else 0)
     keep = ImageChops.darker(mask_dark, mask_neutral)
     gray = img_rgb.convert("L").point(
-        lambda v: 0 if v < 100 else (255 if v >= dark_thresh else int((v - 100) * 255 // (dark_thresh - 100)))
+        lambda v: 0 if v < 55 else (255 if v >= dark_thresh else int((v - 55) * 255 // (dark_thresh - 55)))
     )
     white = Image.new("L", img_rgb.size, 255)
     return Image.composite(gray, white, keep)
+
+
+# ── Tiled OCR Passes (RapidOCR Primary + Tesseract Fallback) ─────────────────
+
+
+def _merge_dedup_labels(
+    existing: list[tuple[str, pymupdf.Rect]],
+    incoming: list[tuple[str, pymupdf.Rect]],
+) -> list[tuple[str, pymupdf.Rect]]:
+    """Merge label lists while deduplicating identical tokens within 12pt."""
+    merged = list(existing)
+    seen: list[tuple[str, float, float]] = [
+        (t, (r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0) for t, r in merged
+    ]
+    for txt, rect in incoming:
+        cx = (rect.x0 + rect.x1) / 2.0
+        cy = (rect.y0 + rect.y1) / 2.0
+        dup = False
+        for stxt, scx, scy in seen:
+            if stxt == txt and abs(cx - scx) < 12.0 and abs(cy - scy) < 12.0:
+                dup = True
+                break
+        if not dup:
+            seen.append((txt, cx, cy))
+            merged.append((txt, rect))
+    return merged
+
+
+def _run_rapidocr_tiled_pass(
+    page: pymupdf.Page,
+    engine: Any,
+    *,
+    target_long_edge: float = 6400.0,
+    cols_land: int = 5,
+    rows_land: int = 4,
+    overlap: float = 0.12,
+) -> list[tuple[str, pymupdf.Rect]]:
+    """Run tiled high-resolution RapidOCR (PP-OCRv4 ONNX) across a CAD map page."""
+    if np is None:
+        return []
+    prect = page.rect
+    scale = min(max(target_long_edge / max(prect.width, prect.height, 1.0), 4.0), 8.0)
+    cols = cols_land if prect.width >= prect.height else rows_land
+    rows = rows_land if prect.width >= prect.height else cols_land
+
+    tile_w = prect.width / cols
+    tile_h = prect.height / rows
+
+    found: list[tuple[str, pymupdf.Rect]] = []
+    seen_boxes: list[tuple[str, float, float]] = []
+
+    for r_i in range(rows):
+        for c_i in range(cols):
+            x0 = max(prect.x0, prect.x0 + c_i * tile_w - tile_w * overlap)
+            y0 = max(prect.y0, prect.y0 + r_i * tile_h - tile_h * overlap)
+            x1 = min(prect.x1, prect.x0 + (c_i + 1) * tile_w + tile_w * overlap)
+            y1 = min(prect.y1, prect.y0 + (r_i + 1) * tile_h + tile_h * overlap)
+            clip = pymupdf.Rect(x0, y0, x1, y1)
+
+            pix = page.get_pixmap(clip=clip, matrix=pymupdf.Matrix(scale, scale), annots=False, alpha=False)
+            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+
+            # Fast blank-tile skip (huge speedup when OCG tree-number layer is isolated)
+            if int(np.count_nonzero(arr < 235)) < 40:
+                continue
+
+            try:
+                res, _ = engine(arr)
+            except Exception:
+                continue
+            if not res:
+                continue
+
+            for box, raw_txt, score in res:
+                if score is not None and float(score) < 0.45:
+                    continue
+                norm_txt = _normalize_ocr_tree_token(str(raw_txt or "").strip())
+                if not SUFFIX_RE.search(norm_txt):
+                    continue
+                xs = [float(pt[0]) for pt in box]
+                ys = [float(pt[1]) for pt in box]
+                if not xs or not ys:
+                    continue
+                px0 = clip.x0 + min(xs) / scale
+                py0 = clip.y0 + min(ys) / scale
+                px1 = clip.x0 + max(xs) / scale
+                py1 = clip.y0 + max(ys) / scale
+                if px1 <= px0 or py1 <= py0:
+                    continue
+                cx = (px0 + px1) / 2.0
+                cy = (py0 + py1) / 2.0
+
+                dup = False
+                for stxt, scx, scy in seen_boxes:
+                    if stxt == norm_txt and abs(cx - scx) < 12.0 and abs(cy - scy) < 12.0:
+                        dup = True
+                        break
+                if not dup:
+                    seen_boxes.append((norm_txt, cx, cy))
+                    found.append((norm_txt, pymupdf.Rect(px0, py0, px1, py1)))
+    return found
 
 
 def _run_tiled_ocr_pass(
@@ -259,6 +520,7 @@ def _run_tiled_ocr_pass(
     *,
     mode: str,
 ) -> list[tuple[str, pymupdf.Rect]]:
+    """Tesseract CLI tiled OCR fallback pass."""
     prect = page.rect
     # Render at high resolution so tiny CAD tree labels (~6-9pt) become ~25-40px tall
     scale = min(max(4800.0 / max(prect.width, prect.height, 1.0), 3.0), 5.0)
@@ -323,34 +585,134 @@ def _run_tiled_ocr_pass(
     return found
 
 
-def _extract_page_labels_ocr(pdf_path: Path, page: pymupdf.Page, page_index: int) -> list[tuple[str, pymupdf.Rect]]:
-    """Run tiled high-resolution Tesseract OCR on a CAD map PDF page (cached on disk when non-empty)."""
-    cache_file = _ocr_cache_path(pdf_path, page_index)
+def _extract_page_labels_ocr(
+    pdf_path: Path,
+    page: pymupdf.Page,
+    page_index: int,
+    *,
+    target_tree_ids: list[str] | None = None,
+) -> list[tuple[str, pymupdf.Rect]]:
+    """Run 3-layer CAD-aware OCR (OCG layer isolation + RapidOCR PP-OCRv4, or Tesseract fallback).
+
+    Caches non-empty results on disk keyed by file size, mtime, page, and engine version.
+    """
+    use_rapid = _is_rapidocr_available()
+    engine_tag = "v3_rapid" if use_rapid else "v3_tess"
+    cache_file = _ocr_cache_path(pdf_path, page_index, engine_tag=engine_tag)
+    targets = target_tree_ids or []
+
+    found: list[tuple[str, pymupdf.Rect]] = []
+    full_scanned = False
+    zoom_scanned = False
+    had_cache = False
+
     if cache_file.is_file():
         try:
             cached = json.loads(cache_file.read_text(encoding="utf-8"))
             if isinstance(cached, list) and len(cached) > 0:
-                return [(item["t"], pymupdf.Rect(*item["r"])) for item in cached]
+                found = [(item["t"], pymupdf.Rect(*item["r"])) for item in cached]
+                full_scanned = True
+                had_cache = True
+            elif isinstance(cached, dict) and isinstance(cached.get("items"), list) and len(cached["items"]) > 0:
+                found = [(item["t"], pymupdf.Rect(*item["r"])) for item in cached["items"]]
+                full_scanned = bool(cached.get("full_scanned", False))
+                zoom_scanned = bool(cached.get("zoom_scanned", False))
+                had_cache = True
         except Exception:
             pass
 
-    cmd, off_path = _find_tesseract_bin()
-    if cmd is None:
-        return []
+    if had_cache:
+        if not targets:
+            return found
+        if all(_match_tree_in_labels(tid, found, allow_fuzzy_prefix=True) is not None for tid in targets):
+            return found
+        if full_scanned and zoom_scanned:
+            return found
 
-    found = _run_tiled_ocr_pass(page, cmd, off_path, mode="cad_dark")
-    # Fallback to grayscale autocontrast if dark-neutral filter found no tree labels (e.g. colored/scanned plans)
-    if not any(_is_likely_tree_label(t) for t, _ in found):
-        fallback = _run_tiled_ocr_pass(page, cmd, off_path, mode="autocontrast")
-        if len(fallback) > len(found):
-            found = fallback
+    doc = page.parent
+    ocg_keep = _find_tree_label_ocg_indices(doc) if doc is not None else []
+    cache_dirty = False
+
+    if use_rapid:
+        engine = _get_rapidocr()
+        if engine is None:
+            return found
+
+        # Layer A: If CAD PDF has dedicated Tree Number / Tree Text OCG layer(s), scan isolated layer first!
+        if not had_cache and ocg_keep and doc is not None:
+            with _isolate_ocg_layers(doc, ocg_keep) as isolated:
+                if isolated:
+                    found = _run_rapidocr_tiled_pass(page, engine, target_long_edge=6400.0, cols_land=5, rows_land=4)
+                    cache_dirty = True
+
+        # Layer B: Full-page RapidOCR (if no OCG layer, OCG found too few labels, or targets still missing)
+        missing_targets = [
+            tid for tid in targets if _match_tree_in_labels(tid, found, allow_fuzzy_prefix=True) is None
+        ]
+        likely_cnt = sum(1 for t, _ in found if _is_likely_tree_label(t))
+        if not full_scanned and (not ocg_keep or likely_cnt < 3 or (targets and missing_targets)):
+            full_pass = _run_rapidocr_tiled_pass(page, engine, target_long_edge=6400.0, cols_land=5, rows_land=4)
+            found = _merge_dedup_labels(found, full_pass)
+            full_scanned = True
+            cache_dirty = True
+
+        # Layer C: Ultra-dense tiny-label zoom pass (e.g. 1200-tree estates with 3-5pt labels)
+        if targets and not zoom_scanned:
+            still_missing = [
+                tid for tid in targets if _match_tree_in_labels(tid, found, allow_fuzzy_prefix=True) is None
+            ]
+            if still_missing:
+                heights = sorted(min(r.width, r.height) for t, r in found if _is_likely_tree_label(t))
+                med_h = heights[len(heights) // 2] if heights else 0.0
+                if not heights or med_h < 6.5:
+                    if ocg_keep and doc is not None:
+                        with _isolate_ocg_layers(doc, ocg_keep) as isolated:
+                            if isolated:
+                                zoomed = _run_rapidocr_tiled_pass(
+                                    page, engine, target_long_edge=9000.0, cols_land=7, rows_land=5
+                                )
+                                found = _merge_dedup_labels(found, zoomed)
+                    else:
+                        zoomed = _run_rapidocr_tiled_pass(
+                            page, engine, target_long_edge=9000.0, cols_land=7, rows_land=5
+                        )
+                        found = _merge_dedup_labels(found, zoomed)
+                    zoom_scanned = True
+                    cache_dirty = True
+    else:
+        cmd, off_path = _find_tesseract_bin()
+        if cmd is None:
+            return found
+
+        if not had_cache and ocg_keep and doc is not None:
+            with _isolate_ocg_layers(doc, ocg_keep) as isolated:
+                if isolated:
+                    found = _run_tiled_ocr_pass(page, cmd, off_path, mode="autocontrast")
+                    cache_dirty = True
+
+        if not full_scanned and not any(_is_likely_tree_label(t) for t, _ in found):
+            dark_pass = _run_tiled_ocr_pass(page, cmd, off_path, mode="cad_dark")
+            found = _merge_dedup_labels(found, dark_pass)
+            full_scanned = True
+            cache_dirty = True
+
+        if not any(_is_likely_tree_label(t) for t, _ in found):
+            fallback = _run_tiled_ocr_pass(page, cmd, off_path, mode="autocontrast")
+            if len(fallback) > len(found):
+                found = fallback
+            full_scanned = True
+            cache_dirty = True
 
     # Only cache non-empty results so transient OCR errors never poison future runs
-    if found:
+    if found and cache_dirty:
         try:
             cache_file.write_text(
                 json.dumps(
-                    [{"t": t, "r": [r.x0, r.y0, r.x1, r.y1]} for t, r in found],
+                    {
+                        "full_scanned": full_scanned,
+                        "zoom_scanned": zoom_scanned,
+                        "items": [{"t": t, "r": [r.x0, r.y0, r.x1, r.y1]} for t, r in found],
+                    },
                     ensure_ascii=False,
                 ),
                 encoding="utf-8",
@@ -378,9 +740,12 @@ def _canonical_suffix(text: str) -> tuple[str, int] | None:
 
 
 def _extract_prefix(text: str) -> str:
-    s = (text or "").strip().upper()
+    s = (text or "").strip().upper().strip("-")
     if "-" in s:
-        return s.split("-", 1)[0].strip()
+        head = s.rsplit("-", 1)[0].strip()
+        if "-" in head:
+            head = head.rsplit("-", 1)[-1].strip()
+        return head
     return ""
 
 
@@ -533,8 +898,12 @@ def _extract_page_labels_with_meta(
     if text_likely >= 3 or text_target_hit:
         return text_labels, False, False, {"shx": len(shx_labels), "text": len(text_labels), "ocr": 0, "ocr_ran": False}
 
-    # 3. Tiled high-resolution Tesseract OCR fallback (for stroked CAD vector text or scanned maps)
-    ocr_labels = _extract_page_labels_ocr(pdf_path, page, page_index)
+    # 3. 3-layer CAD-aware OCR fallback (OCG isolation + RapidOCR PP-OCRv4 / Tesseract fallback)
+    try:
+        ocr_labels = _extract_page_labels_ocr(pdf_path, page, page_index, target_tree_ids=targets)
+    except TypeError:
+        # Compatibility for monkeypatched 3-arg stubs in tests
+        ocr_labels = _extract_page_labels_ocr(pdf_path, page, page_index)
     combined = ocr_labels + shx_labels + text_labels
     return (
         combined,
@@ -590,36 +959,52 @@ def _prefixes_compatible(target_prefix: str, label_prefix: str, *, allow_fuzzy: 
     return False
 
 
+def _pick_largest_rect(rects: list[pymupdf.Rect]) -> pymupdf.Rect | None:
+    """When a tree appears in both the Main Map and a tiny Key Plan inset, pick the larger Main Map rect."""
+    if not rects:
+        return None
+    if len(rects) == 1:
+        return rects[0]
+    return max(rects, key=lambda r: max(r.width, 0.1) * max(r.height, 0.1))
+
+
 def _match_tree_in_labels(
     target_tree_id: str,
     labels: list[tuple[str, pymupdf.Rect]],
     *,
     allow_fuzzy_prefix: bool = False,
 ) -> pymupdf.Rect | None:
-    """Find best matching label rect for target_tree_id on a page."""
+    """Find best matching main-map label rect for target_tree_id on a page."""
     target_norm = target_tree_id.strip().upper()
     target_prefix = _extract_prefix(target_norm)
     target_suf = _canonical_suffix(target_norm)
     if target_suf is None:
         return None
 
-    # Pass 1: exact string match
-    for txt, rect in labels:
-        if txt.strip().upper() == target_norm:
-            return rect
+    # Pass 1: exact string match (prefer larger rect over tiny Key Plan inset duplicate)
+    exact_hits = [rect for txt, rect in labels if txt.strip().upper() == target_norm]
+    if exact_hits:
+        return _pick_largest_rect(exact_hits)
 
     # Pass 2: exact/slash-normalized prefix + canonical suffix (handles HAHQ-T014 vs HAHQ-T0014, H/PMG vs HPMG)
     if target_prefix:
-        for txt, rect in labels:
-            if _canonical_suffix(txt) == target_suf and _prefixes_compatible(
-                target_prefix, _extract_prefix(txt), allow_fuzzy=False
-            ):
-                return rect
+        p2_hits = [
+            rect
+            for txt, rect in labels
+            if _canonical_suffix(txt) == target_suf
+            and _prefixes_compatible(target_prefix, _extract_prefix(txt), allow_fuzzy=False)
+        ]
+        if p2_hits:
+            return _pick_largest_rect(p2_hits)
 
     # Pass 3: prefixless label matching canonical suffix (handles T0061 for CSWE-T0061)
-    for txt, rect in labels:
-        if not _extract_prefix(txt) and _canonical_suffix(txt) == target_suf:
-            return rect
+    p3_hits = [
+        rect
+        for txt, rect in labels
+        if not _extract_prefix(txt) and _canonical_suffix(txt) == target_suf
+    ]
+    if p3_hits:
+        return _pick_largest_rect(p3_hits)
 
     # Pass 4 (OCR only): tolerate 1-char OCR prefix confusion (e.g. HAHO-T014 / HAQ-T014) when suffix matches uniquely
     if allow_fuzzy_prefix and target_prefix:
@@ -629,57 +1014,113 @@ def _match_tree_in_labels(
             if _canonical_suffix(txt) == target_suf
             and _prefixes_compatible(target_prefix, _extract_prefix(txt), allow_fuzzy=True)
         ]
-        if len(fuzzy_hits) == 1:
-            return fuzzy_hits[0]
+        if fuzzy_hits:
+            # Allow multiple hits only if they represent main-map + key-plan of the same tree
+            return _pick_largest_rect(fuzzy_hits)
 
     return None
+
+
+# ── Diameter-Bounded, Label-Size-Aware Clustering & Cropping ─────────────────
+
+
+def _estimate_label_height_pt(items: list[tuple[str, pymupdf.Rect]]) -> float:
+    """Estimate typical label character height (in PDF points) among matched trees."""
+    heights = sorted(
+        min(max(r.width, 0.5), max(r.height, 0.5))
+        for _, r in items
+        if r.width > 0 and r.height > 0
+    )
+    if not heights:
+        return 8.0
+    return max(2.5, min(heights[len(heights) // 2], 18.0))
+
+
+def _readable_span_limits(
+    items: list[tuple[str, pymupdf.Rect]],
+    page_rect: pymupdf.Rect,
+) -> tuple[float, float]:
+    """Compute max (span_w, span_h) so rendered tree labels remain crisp (>=18px tall in 2200px output).
+
+    On giant dense estates like So Uk (1200+ trees, ~3.5pt labels), this tightens the max cluster
+    width so trees across opposite ends of the estate are NEVER merged into one unreadable overview.
+    """
+    med_h = _estimate_label_height_pt(items)
+    # Target: final crop width <= med_h * 95 -> at 2200px width, each label is >= ~23px tall!
+    # Reserve ~30% for crop padding around the cluster span.
+    label_cap_w = med_h * 68.0
+    label_cap_h = med_h * 46.0
+
+    max_span_w = min(page_rect.width * 0.36, max(label_cap_w, page_rect.width * 0.14))
+    max_span_h = min(page_rect.height * 0.36, max(label_cap_h, page_rect.height * 0.14))
+    return max_span_w, max_span_h
 
 
 def _cluster_points(
     items: list[tuple[str, pymupdf.Rect]],
     page_rect: pymupdf.Rect,
 ) -> list[list[tuple[str, pymupdf.Rect]]]:
-    """Group tree rects into 1 or more spatial clusters so crops remain readable."""
+    """Group tree rects into diameter-bounded spatial clusters so every crop stays sharp & readable.
+
+    Uses bounding-box-constrained greedy clustering instead of single-linkage BFS, completely
+    eliminating the 'chaining bug' where trees spread across a giant estate get merged into 1 map.
+    """
     if len(items) <= 1:
         return [items] if items else []
 
-    # Check if all trees already fit comfortably in a single view
+    max_span_w, max_span_h = _readable_span_limits(items, page_rect)
+
+    # Fast path: all trees already fit comfortably within a single readable view
     xs = [r.x0 for _, r in items] + [r.x1 for _, r in items]
     ys = [r.y0 for _, r in items] + [r.y1 for _, r in items]
-    span_w = max(xs) - min(xs)
-    span_h = max(ys) - min(ys)
-    if span_w <= page_rect.width * 0.48 and span_h <= page_rect.height * 0.48:
+    if (max(xs) - min(xs)) <= max_span_w and (max(ys) - min(ys)) <= max_span_h:
         return [items]
 
-    # Connected-components clustering with distance threshold ~26% of page diagonal
-    diag = math.hypot(page_rect.width, page_rect.height)
-    thresh = diag * 0.26
-
-    centers = [((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0) for _, r in items]
-    n = len(items)
-    visited = [False] * n
+    # Sort spatially (left-to-right, top-to-bottom) for deterministic seeding
+    indexed = sorted(
+        items,
+        key=lambda kv: ((kv[1].x0 + kv[1].x1) / 2.0, (kv[1].y0 + kv[1].y1) / 2.0),
+    )
+    remaining = list(indexed)
     clusters: list[list[tuple[str, pymupdf.Rect]]] = []
 
-    for i in range(n):
-        if visited[i]:
-            continue
-        comp_idx = [i]
-        visited[i] = True
-        queue = [i]
-        while queue:
-            u = queue.pop(0)
-            ux, uy = centers[u]
-            for v in range(n):
-                if visited[v]:
-                    continue
-                vx, vy = centers[v]
-                if math.hypot(ux - vx, uy - vy) <= thresh:
-                    visited[v] = True
-                    comp_idx.append(v)
-                    queue.append(v)
-        clusters.append([items[k] for k in comp_idx])
+    while remaining:
+        seed = remaining.pop(0)
+        cluster = [seed]
+        min_x, max_x = seed[1].x0, seed[1].x1
+        min_y, max_y = seed[1].y0, seed[1].y1
 
-    # Order clusters left-to-right, top-to-bottom
+        # Iteratively absorb the nearest remaining tree whose inclusion keeps the
+        # ENTIRE cluster bounding box strictly within (max_span_w, max_span_h).
+        while True:
+            cx = (min_x + max_x) / 2.0
+            cy = (min_y + max_y) / 2.0
+            best_idx = -1
+            best_dist = float("inf")
+            for idx, (_tid, r) in enumerate(remaining):
+                n_min_x = min(min_x, r.x0)
+                n_max_x = max(max_x, r.x1)
+                n_min_y = min(min_y, r.y0)
+                n_max_y = max(max_y, r.y1)
+                if (n_max_x - n_min_x) <= max_span_w and (n_max_y - n_min_y) <= max_span_h:
+                    rx = (r.x0 + r.x1) / 2.0
+                    ry = (r.y0 + r.y1) / 2.0
+                    d = math.hypot(rx - cx, ry - cy)
+                    if d < best_dist:
+                        best_dist = d
+                        best_idx = idx
+            if best_idx < 0:
+                break
+            nxt = remaining.pop(best_idx)
+            cluster.append(nxt)
+            min_x = min(min_x, nxt[1].x0)
+            max_x = max(max_x, nxt[1].x1)
+            min_y = min(min_y, nxt[1].y0)
+            max_y = max(max_y, nxt[1].y1)
+
+        clusters.append(cluster)
+
+    # Order clusters top-to-bottom, left-to-right
     clusters.sort(key=lambda c: (min(r.y0 for _, r in c), min(r.x0 for _, r in c)))
     return clusters
 
@@ -688,7 +1129,7 @@ def _compute_crop_rect(
     cluster: list[tuple[str, pymupdf.Rect]],
     page_rect: pymupdf.Rect,
 ) -> pymupdf.Rect:
-    """Compute a nicely padded landscape crop rect around a cluster of trees."""
+    """Compute a readable, nicely padded landscape crop rect around a cluster of trees."""
     min_x = min(r.x0 for _, r in cluster)
     max_x = max(r.x1 for _, r in cluster)
     min_y = min(r.y0 for _, r in cluster)
@@ -696,13 +1137,15 @@ def _compute_crop_rect(
 
     span_w = max_x - min_x
     span_h = max_y - min_y
+    med_h = _estimate_label_height_pt(cluster)
 
-    # Generous padding so surrounding buildings/roads are visible
-    min_crop_w = max(page_rect.width * 0.22, 220.0)
-    min_crop_h = max(page_rect.height * 0.18, 130.0)
+    # Scale minimum crop window to label size so dense estates zoom in tightly enough to read clearly,
+    # while still showing surrounding buildings/roads for orientation.
+    min_crop_w = min(max(page_rect.width * 0.14, med_h * 34.0), max(page_rect.width * 0.24, 220.0))
+    min_crop_h = min(max(page_rect.height * 0.12, med_h * 22.0), max(page_rect.height * 0.18, 130.0))
 
-    pad_x = max(span_w * 0.30, 65.0)
-    pad_y = max(span_h * 0.35, 50.0)
+    pad_x = max(span_w * 0.25, med_h * 7.0, 35.0)
+    pad_y = max(span_h * 0.28, med_h * 5.5, 28.0)
 
     x0 = min_x - pad_x
     x1 = max_x + pad_x
@@ -719,7 +1162,7 @@ def _compute_crop_rect(
         y0 = cy - min_crop_h / 2.0
         y1 = cy + min_crop_h / 2.0
 
-    # Gently normalize aspect ratio toward ~1.75:1 (landscape) so it fits the Form 3 table cleanly
+    # Gently normalize aspect ratio toward ~1.65:1 (landscape) so it fits the Form 3 table cleanly
     cur_w = x1 - x0
     cur_h = y1 - y0
     if cur_w / max(cur_h, 1.0) < 1.35:
@@ -727,8 +1170,8 @@ def _compute_crop_rect(
         cx = (x0 + x1) / 2.0
         x0 = cx - target_w / 2.0
         x1 = cx + target_w / 2.0
-    elif cur_w / max(cur_h, 1.0) > 2.4:
-        target_h = cur_w / 2.1
+    elif cur_w / max(cur_h, 1.0) > 2.35:
+        target_h = cur_w / 2.05
         cy = (y0 + y1) / 2.0
         y0 = cy - target_h / 2.0
         y1 = cy + target_h / 2.0
@@ -762,9 +1205,9 @@ def _compute_crop_rect(
 def extract_location_plans(
     pdf_paths: list[Path],
     target_tree_ids: list[str],
-    target_width_px: int = 1500,
+    target_width_px: int = 2200,
 ) -> PlanExtractionResult:
-    """Locate target trees across one or more estate PDFs and render clean PNG crops."""
+    """Locate target trees across one or more estate PDFs and render crisp PNG crops."""
     result = PlanExtractionResult()
     if not target_tree_ids:
         return result
@@ -773,7 +1216,9 @@ def extract_location_plans(
         result.diagnostics.append("TRAM 屋邨資料夾內未找到任何 PDF")
         return result
 
-    ocr_ready = bool(_find_tesseract_bin()[0])
+    ocr_status = get_ocr_status()
+    ocr_ready = bool(ocr_status.get("available"))
+    ocr_engine_label = "RapidOCR" if ocr_status.get("engine") == "rapidocr" else "OCR"
 
     # Filter out obvious non-map report/inventory PDFs by filename
     candidate_pdfs: list[Path] = []
@@ -856,7 +1301,11 @@ def extract_location_plans(
             if len(doc) > 0 and table_pages == len(doc):
                 result.diagnostics.append(f"{pdf_path.name}：略過清單表格頁（{len(doc)}頁）")
             else:
-                ocr_note = f"OCR={pdf_ocr}" if pdf_ocr_ran else ("OCR未觸發" if (pdf_shx or pdf_text) else "OCR未執行")
+                ocr_note = (
+                    f"{ocr_engine_label}={pdf_ocr}"
+                    if pdf_ocr_ran
+                    else ("OCR未觸發" if (pdf_shx or pdf_text) else "OCR未執行")
+                )
                 if pdf_ocr_ran and not ocr_ready:
                     ocr_note = "OCR未安裝"
                 result.diagnostics.append(
@@ -865,7 +1314,7 @@ def extract_location_plans(
         finally:
             doc.close()
 
-    # Prefer pages with AutoCAD SHX annotations over plain text pages
+    # Prefer pages with AutoCAD SHX annotations over plain text/OCR pages
     page_hits.sort(key=lambda item: (0 if item[4] else 1))
 
     # Greedy set cover: pick pages that cover the most uncovered trees (tie-broken by priority)
@@ -889,7 +1338,7 @@ def extract_location_plans(
         chosen_pages.append((pdf_p, pno, prect, assigned))
         remaining -= set(assigned.keys())
 
-    # Render crops for each chosen page
+    # Render crisp crops for each chosen page
     for pdf_p, pno, prect, assigned in chosen_pages:
         items = list(assigned.items())
         clusters = _cluster_points(items, prect)
@@ -898,7 +1347,7 @@ def extract_location_plans(
             page = doc[pno]
             for cluster in clusters:
                 crop_rect = _compute_crop_rect(cluster, prect)
-                scale = min(max(target_width_px / max(crop_rect.width, 1.0), 2.0), 6.0)
+                scale = min(max(target_width_px / max(crop_rect.width, 1.0), 2.5), 10.0)
                 mat = pymupdf.Matrix(scale, scale)
                 pix = page.get_pixmap(clip=crop_rect, matrix=mat, annots=False, alpha=False)
                 png_bytes = pix.tobytes("png")

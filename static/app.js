@@ -88,7 +88,7 @@
     if (!hasOcrField) {
       pills.push(`<span class="pill err">OCR 引擎：後端尚未重啟（請於統籌頁重啟此工具）</span>`);
     } else if (src.ocr.available) {
-      pills.push(`<span class="pill ok" title="${esc(src.ocr.path || "")}">OCR 引擎：已就緒</span>`);
+      pills.push(`<span class="pill ok" title="${esc(src.ocr.path || "")}">OCR 引擎：${esc(src.ocr.reason || "已就緒")}</span>`);
     } else {
       pills.push(`<span class="pill err">OCR 引擎：${esc(src.ocr.reason || "未就緒")}</span>`);
     }
