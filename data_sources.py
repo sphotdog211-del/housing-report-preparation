@@ -655,10 +655,10 @@ def scan_photo_folder(
             break
         if cname.startswith(target_chi):
             suffix = cname[len(target_chi) :].strip()
-            # Trailing staff initial(s) like 'R', 'S', 'KC'
-            if suffix and re.match(r"^[A-Za-z0-9\u4e00-\u9fff]{1,6}$", suffix):
+            # Trailing staff initial(s) like 'R', 'C', 'N', 'KC'
+            if suffix and re.match(r"^[A-Za-z]{1,4}$", suffix):
                 matched_estate_dir = child
-                staff_mark = suffix
+                staff_mark = suffix.upper()
                 break
 
     if matched_estate_dir is None:
