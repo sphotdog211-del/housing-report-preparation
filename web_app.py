@@ -305,7 +305,13 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
                         server_dest = output_dir / filename
 
                 # Load TRAM tree data & PDF plans across all configured TRAM roots (priority order)
-                tram_dirs = find_tram_estate_dirs(tram_roots_raw, estate_prefix)
+                estate_chi = est_req.get("estate_chinese", "").strip()
+                tram_dirs = find_tram_estate_dirs(
+                    tram_roots_raw,
+                    estate_prefix,
+                    estate_english=estate_eng,
+                    estate_chinese=estate_chi,
+                )
                 tram_trees = load_tram_tree_data_multi(tram_dirs) if tram_dirs else {}
                 pdf_paths = collect_tram_pdfs_multi(tram_dirs) if tram_dirs else []
 
@@ -489,10 +495,7 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
         if not att_file:
             return jsonify({"error": "尚未設定或找不到每日工作 Excel（ALL attendance GA.xlsx）"}), 400
 
-        referrals_by_tree: dict[str, list[Any]] = {}
-        registry = EstateRegistry()
-        if ref_files:
-            referrals_by_tree, registry = load_referrals_and_estates_multi(ref_files)
+        referrals_by_tree, registry = load_referrals_and_estates_multi(ref_files)
 
         attendance = load_attendance_for_date(att_file, target_date)
         tram_roots_raw = cfg["tram_root"]
@@ -517,7 +520,12 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
             photo_check = scan_photo_folder(photo_root, target_date, estate_chi, pure_pruning_ids)
 
             # Load TRAM tree data & PDF availability across all configured TRAM roots (priority order)
-            tram_dirs = find_tram_estate_dirs(tram_roots_raw, estate_prefix)
+            tram_dirs = find_tram_estate_dirs(
+                tram_roots_raw,
+                estate_prefix,
+                estate_english=estate_eng,
+                estate_chinese=estate_chi,
+            )
             tram_trees = load_tram_tree_data_multi(tram_dirs) if tram_dirs else {}
             pdf_paths = collect_tram_pdfs_multi(tram_dirs) if tram_dirs else []
             pdf_files = [p.name for p in pdf_paths]

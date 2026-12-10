@@ -15,6 +15,7 @@ files on a shared server/NAS are never locked while colleagues are editing.
 
 from __future__ import annotations
 
+import csv
 import os
 import re
 import shutil
@@ -542,24 +543,136 @@ def list_recent_attendance_dates(xlsx_path: Path, limit: int = 45) -> list[str]:
     return [d.strftime("%Y-%m-%d") for d in sorted(dates_set, reverse=True)[:limit]]
 
 
-def find_tram_estate_dir(tram_root: Path, estate_prefix: str) -> Path | None:
-    if not tram_root or not tram_root.is_dir() or not estate_prefix:
+def load_estates_csv(csv_path: Path | None = None) -> list[EstateInfo]:
+    """Load built-in estates.csv (english, chinese, code) as baseline estate registry."""
+    path = csv_path or (Path(__file__).resolve().parent / "estates.csv")
+    if not path.is_file():
+        return []
+    items: list[EstateInfo] = []
+    with path.open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            eng = (row.get("english") or "").strip()
+            chi = (row.get("chinese") or "").strip()
+            code = (row.get("code") or "").strip().upper()
+            if eng or chi or code:
+                items.append(EstateInfo(english_name=eng, chinese_name=chi, prefix=code))
+    return items
+
+
+def _code_variants(estate_prefix: str) -> list[str]:
+    """Return folder-safe code variants, e.g. 'H/HC' -> ['H/HC', 'H-HC', 'H_HC', 'HC']."""
+    raw = (estate_prefix or "").strip().upper()
+    if not raw:
+        return []
+    variants = [raw]
+    if "/" in raw:
+        variants.extend([raw.replace("/", "-"), raw.replace("/", "_"), raw.replace("/", " "), raw.split("/")[-1]])
+    return list(dict.fromkeys(v for v in variants if v))
+
+
+def _folder_matches_estate(
+    folder_name: str,
+    code_variants: list[str],
+    eng_norm: str,
+    chi_clean: str,
+) -> int:
+    """Return match priority score (lower is better, 0 = no match)."""
+    name = folder_name.strip()
+    if not name or name.startswith(".") or name.startswith("~"):
+        return 0
+    name_u = name.upper()
+    name_norm = _norm_key(name)
+
+    # 1. Exact code match (e.g. 'CSWE', 'CO', 'H-HC')
+    for code in code_variants:
+        if name_u == code:
+            return 1
+
+    # 2. Exact normalized English name or Chinese name match
+    if eng_norm and name_norm == eng_norm:
+        return 2
+    if chi_clean and name == chi_clean:
+        return 2
+
+    # 3. Folder name contains code as a standalone token (e.g. 'CSWE 長沙灣邨', '02_CSWE', 'CSWE-2024')
+    for code in code_variants:
+        if len(code) >= 2 and re.search(rf"(?:^|[^A-Z0-9]){re.escape(code)}(?:[^A-Z0-9]|$)", name_u):
+            return 3
+
+    # 4. Folder name contains full Chinese estate name (e.g. '02 長沙灣邨', '長沙灣邨 (CSWE)')
+    if chi_clean and len(chi_clean) >= 2 and chi_clean in name:
+        return 4
+
+    # 5. Folder name contains normalized English estate name (e.g. 'Cheung Sha Wan Estate 2024')
+    if eng_norm and len(eng_norm) >= 6 and eng_norm in name_norm:
+        return 5
+
+    return 0
+
+
+def find_tram_estate_dir(
+    tram_root: Path,
+    estate_prefix: str,
+    estate_english: str = "",
+    estate_chinese: str = "",
+    max_depth: int = 3,
+) -> Path | None:
+    """Locate an estate folder under tram_root (up to max_depth levels deep) by code, English, or Chinese name."""
+    if not tram_root or not tram_root.is_dir():
         return None
-    target = estate_prefix.strip().upper()
-    for child in tram_root.iterdir():
-        if child.is_dir() and child.name.strip().upper() == target:
-            return child
+    codes = _code_variants(estate_prefix)
+    eng_norm = _norm_key(estate_english)
+    chi_clean = re.sub(r"[（(][^）)]*[）)]", "", (estate_chinese or "")).strip()
+    if not codes and not eng_norm and not chi_clean:
+        return None
+
+    best_score = 999
+    best_depth = 999
+    best_path: Path | None = None
+
+    queue: list[tuple[Path, int]] = [(tram_root, 0)]
+    while queue:
+        cur_dir, depth = queue.pop(0)
+        if depth >= max_depth:
+            continue
+        try:
+            children = sorted(cur_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for child in children:
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            score = _folder_matches_estate(child.name, codes, eng_norm, chi_clean)
+            if score > 0 and (score < best_score or (score == best_score and depth + 1 < best_depth)):
+                best_score = score
+                best_depth = depth + 1
+                best_path = child
+            elif depth + 1 < max_depth:
+                queue.append((child, depth + 1))
+
+    return best_path
+
+
+def _find_tram_excel_recursive(tram_estate_dir: Path) -> Path | None:
+    """Find export_report_*.xlsx (or any .xlsx) inside estate dir or its immediate subfolders."""
+    direct = find_latest_excel(tram_estate_dir, keyword="export_report") or find_latest_excel(tram_estate_dir)
+    if direct:
+        return direct
+    for sub in sorted(tram_estate_dir.iterdir(), key=lambda p: p.name):
+        if sub.is_dir() and not sub.name.startswith("."):
+            found = find_latest_excel(sub, keyword="export_report") or find_latest_excel(sub)
+            if found:
+                return found
     return None
 
 
 def load_tram_tree_data(tram_estate_dir: Path) -> dict[str, dict[str, str]]:
-    """Load export_report_*.xlsx from a TRAM estate directory.
+    """Load export_report_*.xlsx from a TRAM estate directory (or immediate subfolder).
 
     Uses Aggregated DBH (mm) as DBH (falling back to DBH1 (mm) if empty).
     """
-    xlsx_path = find_latest_excel(tram_estate_dir, keyword="export_report") or find_latest_excel(
-        tram_estate_dir
-    )
+    xlsx_path = _find_tram_excel_recursive(tram_estate_dir)
     if not xlsx_path:
         return {}
 
@@ -721,7 +834,7 @@ def find_latest_excels_multi(raw_paths: str, keyword: str = "") -> list[Path]:
 def load_referrals_and_estates_multi(
     xlsx_paths: list[Path],
 ) -> tuple[dict[str, list[ReferralRecord]], EstateRegistry]:
-    """Merge Referral SummaryTables and estate maps from multiple files (earlier paths take priority)."""
+    """Merge Referral SummaryTables and estate maps from multiple files + built-in estates.csv."""
     merged_refs: dict[str, list[ReferralRecord]] = {}
     seen_ref_keys: set[tuple[str, str, str, str]] = set()
     merged_estates: list[EstateInfo] = []
@@ -741,16 +854,33 @@ def load_referrals_and_estates_multi(
                 seen_prefixes.add(pkey)
                 merged_estates.append(est)
 
+    # Always merge built-in estates.csv as baseline fallback
+    for est in load_estates_csv():
+        pkey = est.prefix.upper()
+        if pkey and pkey not in seen_prefixes:
+            seen_prefixes.add(pkey)
+            merged_estates.append(est)
+
     return merged_refs, EstateRegistry(merged_estates)
 
 
-def find_tram_estate_dirs(tram_roots_raw: str, estate_prefix: str) -> list[Path]:
-    """Find matching <PREFIX> folders across multiple TRAM root directories in priority order."""
+def find_tram_estate_dirs(
+    tram_roots_raw: str,
+    estate_prefix: str,
+    estate_english: str = "",
+    estate_chinese: str = "",
+) -> list[Path]:
+    """Find matching estate folders across multiple TRAM root directories in priority order."""
     dirs: list[Path] = []
     seen: set[str] = set()
     for entry in split_paths(tram_roots_raw):
         root = Path(entry)
-        d = find_tram_estate_dir(root, estate_prefix)
+        d = find_tram_estate_dir(
+            root,
+            estate_prefix,
+            estate_english=estate_english,
+            estate_chinese=estate_chinese,
+        )
         if d is not None:
             key = str(d.resolve())
             if key not in seen:
@@ -772,9 +902,17 @@ def load_tram_tree_data_multi(estate_dirs: list[Path]) -> dict[str, dict[str, st
 
 
 def collect_tram_pdfs_multi(estate_dirs: list[Path]) -> list[Path]:
-    """Collect PDFs across multiple TRAM estate directories in priority order."""
+    """Collect PDFs across multiple TRAM estate directories (including immediate subfolders) in priority order."""
     pdfs: list[Path] = []
+    seen: set[str] = set()
     for d in estate_dirs:
-        if d.is_dir():
-            pdfs.extend(sorted(d.glob("*.pdf")))
+        if not d.is_dir():
+            continue
+        direct = sorted(d.glob("*.pdf"))
+        nested = sorted(p for sub in d.iterdir() if sub.is_dir() and not sub.name.startswith(".") for p in sub.glob("*.pdf"))
+        for p in direct + nested:
+            key = str(p.resolve())
+            if key not in seen:
+                seen.add(key)
+                pdfs.append(p)
     return pdfs

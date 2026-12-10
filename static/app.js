@@ -282,6 +282,7 @@
       const modeSel = document.querySelector(`.save-mode-select[data-eidx="${eIdx}"]`);
       selectedEstates.push({
         estate_english: est.estate_english,
+        estate_chinese: est.estate_chinese || "",
         estate_prefix: est.estate_prefix,
         tree_ids: treeIds,
         save_mode: modeSel ? modeSel.value : "normal",
