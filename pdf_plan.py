@@ -66,21 +66,85 @@ class PlanExtractionResult:
     matched_trees: list[str] = field(default_factory=list)
 
 
-def _extract_page_labels(page: pymupdf.Page) -> list[tuple[str, pymupdf.Rect]]:
-    """Extract (label_text, rect) from both AutoCAD SHX annotations and regular words."""
+NON_PLAN_FILENAME_KEYWORDS = (
+    "export_report",
+    "inventory",
+    "form1",
+    "form 1",
+    "form_1",
+    "formone",
+    "form2",
+    "form 2",
+    "form_2",
+    "formtwo",
+    "record",
+    "summary",
+    "photo",
+    "checklist",
+)
+
+PLAN_FILENAME_KEYWORDS = (
+    "plan",
+    "tsp",
+    "autocad",
+    "cad",
+    "survey",
+    "suvey",  # common typo in HAHQ_Tree Suvey Plan
+    "layout",
+    "map",
+)
+
+
+def _is_non_plan_pdf_name(pdf_path: Path) -> bool:
+    name_l = pdf_path.name.lower()
+    if any(kw in name_l for kw in PLAN_FILENAME_KEYWORDS):
+        return False
+    return any(kw in name_l for kw in NON_PLAN_FILENAME_KEYWORDS)
+
+
+def _is_table_report_page(page: pymupdf.Page) -> bool:
+    """Detect exported Tree Inventory Record / Form 1 / Form 2 table PDFs (not CAD maps)."""
+    text_l = (page.get_text("text") or "").lower()
+    if "tree inventory record" in text_l:
+        return True
+    if "aggregated dbh" in text_l and "crown spread" in text_l:
+        return True
+    if "print date:" in text_l and "contract no./region name:" in text_l:
+        return True
+    return False
+
+
+def _is_vertical_table_column(hits: dict[str, pymupdf.Rect]) -> bool:
+    """Detect when matched tree IDs are stacked in a single vertical table column rather than a 2D map."""
+    if len(hits) < 4:
+        return False
+    xs = [(r.x0 + r.x1) / 2.0 for r in hits.values()]
+    ys = [(r.y0 + r.y1) / 2.0 for r in hits.values()]
+    x_span = max(xs) - min(xs)
+    y_span = max(ys) - min(ys)
+    return x_span < 20.0 and y_span > 80.0
+
+
+def _extract_page_labels(page: pymupdf.Page) -> tuple[list[tuple[str, pymupdf.Rect]], bool]:
+    """Extract (label_text, rect) from AutoCAD SHX annotations or regular words.
+
+    Returns (labels, has_shx_annots).
+    """
     labels: list[tuple[str, pymupdf.Rect]] = []
-    # 1. AutoCAD SHX annotations
+    # 1. AutoCAD SHX annotations (gold standard for CAD Tree Survey Plans)
     for annot in page.annots() or []:
         content = (annot.info.get("content") or "").strip()
         if content and SUFFIX_RE.search(content):
             labels.append((content, pymupdf.Rect(annot.rect)))
-    # 2. Regular PDF text words (fallback if PDF uses TrueType text instead of SHX)
-    if not labels:
-        for w in page.get_text("words") or []:
-            txt = (w[4] or "").strip()
-            if txt and SUFFIX_RE.search(txt):
-                labels.append((txt, pymupdf.Rect(w[0], w[1], w[2], w[3])))
-    return labels
+    if labels:
+        return labels, True
+
+    # 2. Regular PDF text words (fallback if a CAD map uses TrueType text instead of SHX)
+    for w in page.get_text("words") or []:
+        txt = (w[4] or "").strip()
+        if txt and SUFFIX_RE.search(txt):
+            labels.append((txt, pymupdf.Rect(w[0], w[1], w[2], w[3])))
+    return labels, False
 
 
 def _match_tree_in_labels(
@@ -248,33 +312,38 @@ def extract_location_plans(
         result.missing_trees = list(target_tree_ids)
         return result
 
+    # Filter out obvious non-map report/inventory PDFs by filename
+    candidate_pdfs = [p for p in pdf_paths if p.is_file() and not _is_non_plan_pdf_name(p)]
+
     # Preserve parent directory priority order (e.g. TRAM 2024 before TRAM 2023),
-    # and within each directory prefer detailed sheets (TSP01/TSP02) over overview sheets (A1).
+    # prefer filenames containing plan/CAD keywords, and prefer detail sheets (TSP01) over overview (A1).
     dir_order: dict[str, int] = {}
-    for p in pdf_paths:
+    for p in candidate_pdfs:
         pkey = str(p.parent)
         if pkey not in dir_order:
             dir_order[pkey] = len(dir_order)
 
-    def _pdf_priority(p: Path) -> tuple[int, int, str]:
+    def _pdf_priority(p: Path) -> tuple[int, int, int, str]:
+        name_l = p.name.lower()
         name_u = p.name.upper()
+        not_named_plan = 0 if any(kw in name_l for kw in PLAN_FILENAME_KEYWORDS) else 1
         is_overview = 1 if ("-A1" in name_u or "_A1" in name_u) else 0
-        return (dir_order.get(str(p.parent), 999), is_overview, name_u)
+        return (dir_order.get(str(p.parent), 999), not_named_plan, is_overview, name_u)
 
-    sorted_pdfs = sorted(pdf_paths, key=_pdf_priority)
+    sorted_pdfs = sorted(candidate_pdfs, key=_pdf_priority)
 
-    # Map each (pdf_path, page_idx) -> {tree_id: rect}
-    page_hits: list[tuple[Path, int, pymupdf.Rect, dict[str, pymupdf.Rect]]] = []
+    # Map each (pdf_path, page_idx, has_shx) -> {tree_id: rect}
+    page_hits: list[tuple[Path, int, pymupdf.Rect, dict[str, pymupdf.Rect], bool]] = []
     for pdf_path in sorted_pdfs:
-        if not pdf_path.is_file():
-            continue
         try:
             doc = pymupdf.open(pdf_path)
         except Exception:
             continue
         try:
             for pno, page in enumerate(doc):
-                labels = _extract_page_labels(page)
+                if _is_table_report_page(page):
+                    continue
+                labels, has_shx = _extract_page_labels(page)
                 if not labels:
                     continue
                 hits: dict[str, pymupdf.Rect] = {}
@@ -282,25 +351,35 @@ def extract_location_plans(
                     rect = _match_tree_in_labels(tid, labels)
                     if rect is not None:
                         hits[tid] = rect
-                if hits:
-                    page_hits.append((pdf_path, pno, pymupdf.Rect(page.rect), hits))
+                if not hits:
+                    continue
+                # Guard against unmarked table PDFs where all tree IDs sit in a single vertical column
+                if not has_shx and _is_vertical_table_column(hits):
+                    continue
+                page_hits.append((pdf_path, pno, pymupdf.Rect(page.rect), hits, has_shx))
         finally:
             doc.close()
+
+    # Prefer pages with AutoCAD SHX annotations over plain text pages
+    page_hits.sort(key=lambda item: (0 if item[4] else 1))
 
     # Greedy set cover: pick pages that cover the most uncovered trees (tie-broken by priority)
     remaining = set(target_tree_ids)
     chosen_pages: list[tuple[Path, int, pymupdf.Rect, dict[str, pymupdf.Rect]]] = []
     while remaining and page_hits:
         best_idx = -1
-        best_count = 0
-        for idx, (_, _, _, hits) in enumerate(page_hits):
+        best_score = (-1, -1)
+        for idx, (_, _, _, hits, has_shx) in enumerate(page_hits):
             cnt = len(remaining.intersection(hits.keys()))
-            if cnt > best_count:
-                best_count = cnt
+            if cnt == 0:
+                continue
+            score = (1 if has_shx else 0, cnt)
+            if score > best_score:
+                best_score = score
                 best_idx = idx
-        if best_idx < 0 or best_count == 0:
+        if best_idx < 0:
             break
-        pdf_p, pno, prect, hits = page_hits.pop(best_idx)
+        pdf_p, pno, prect, hits, _ = page_hits.pop(best_idx)
         assigned = {tid: hits[tid] for tid in target_tree_ids if tid in remaining and tid in hits}
         chosen_pages.append((pdf_p, pno, prect, assigned))
         remaining -= set(assigned.keys())
