@@ -15,14 +15,185 @@ Handles:
 
 from __future__ import annotations
 
+import hashlib
+import io
+import json
 import math
+import os
 import re
+import shutil
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pymupdf
+from PIL import Image, ImageOps
 
 SUFFIX_RE = re.compile(r"(?:^|-)([A-Z])0*(\d+)\b", re.IGNORECASE)
+OCR_WHITELIST_CFG = "--psm 11 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+
+
+def _tesseract_off_path() -> list[Path]:
+    """Windows install locations checked after PATH (mirrors Housing-Report workorder.py)."""
+    candidates: list[Path] = []
+    seen: set[str] = set()
+
+    def add(root: str) -> None:
+        root = root.strip()
+        if not root:
+            return
+        path = Path(root) / "Tesseract-OCR" / "tesseract.exe"
+        key = os.path.normcase(os.path.normpath(str(path)))
+        if key not in seen:
+            seen.add(key)
+            candidates.append(path)
+
+    add(os.environ.get("LOCALAPPDATA", ""))
+    add(os.environ.get("ProgramW6432", "") or os.environ.get("ProgramFiles", ""))
+    add(os.environ.get("ProgramFiles", ""))
+    add(os.environ.get("ProgramFiles(x86)", ""))
+    return candidates
+
+
+def _get_tesseract():
+    """Return configured pytesseract module if available, else None."""
+    try:
+        import pytesseract
+    except ImportError:
+        return None
+    cmd = shutil.which("tesseract")
+    off_path = False
+    if not cmd:
+        for cand in _tesseract_off_path():
+            if cand.is_file():
+                cmd = str(cand)
+                off_path = True
+                break
+    if not cmd:
+        return None
+    pytesseract.pytesseract.tesseract_cmd = cmd
+    if off_path:
+        tessdata = Path(cmd).parent / "tessdata"
+        if tessdata.is_dir():
+            os.environ["TESSDATA_PREFIX"] = str(tessdata)
+    return pytesseract
+
+
+def _normalize_ocr_tree_token(raw: str) -> str:
+    """Fix common OCR digit/letter confusions inside tree numbers (e.g. T0O07 -> T0007)."""
+    s = re.sub(r"[^A-Za-z0-9\-]", "", (raw or "").upper())
+    if not s:
+        return ""
+    # Fix O->0 and I/L->1 after T/A followed by digits/O/I
+    m = re.match(r"^([A-Z0-9]{0,6}-?)([TA])([0-9OIL]{2,5})$", s)
+    if m:
+        prefix, letter, digits = m.groups()
+        digits_fixed = digits.replace("O", "0").replace("I", "1").replace("L", "1")
+        return f"{prefix}{letter}{digits_fixed}"
+    return s
+
+
+def _ocr_cache_path(pdf_path: Path, page_index: int) -> Path:
+    cache_dir = Path(tempfile.gettempdir()) / "form3_ocr_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        st = pdf_path.stat()
+        sig = f"{pdf_path.resolve()}|{st.st_size}|{int(st.st_mtime)}|{page_index}|v1"
+    except OSError:
+        sig = f"{pdf_path}|{page_index}|v1"
+    h = hashlib.sha1(sig.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    return cache_dir / f"ocr_{h}.json"
+
+
+def _extract_page_labels_ocr(pdf_path: Path, page: pymupdf.Page, page_index: int) -> list[tuple[str, pymupdf.Rect]]:
+    """Run tiled high-resolution Tesseract OCR on a CAD map PDF page (cached on disk)."""
+    cache_file = _ocr_cache_path(pdf_path, page_index)
+    if cache_file.is_file():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            return [(item["t"], pymupdf.Rect(*item["r"])) for item in cached]
+        except Exception:
+            pass
+
+    engine = _get_tesseract()
+    if engine is None:
+        return []
+
+    prect = page.rect
+    # Render at high resolution so tiny CAD tree labels (~6-8pt) become ~30-40px tall
+    scale = min(max(4200.0 / max(prect.width, prect.height, 1.0), 2.5), 4.5)
+    cols = 3 if prect.width >= prect.height else 2
+    rows = 2 if prect.width >= prect.height else 3
+    overlap = 0.12
+
+    tile_w = prect.width / cols
+    tile_h = prect.height / rows
+
+    found: list[tuple[str, pymupdf.Rect]] = []
+    seen_boxes: list[tuple[str, float, float]] = []
+
+    for r_i in range(rows):
+        for c_i in range(cols):
+            x0 = max(prect.x0, prect.x0 + c_i * tile_w - tile_w * overlap)
+            y0 = max(prect.y0, prect.y0 + r_i * tile_h - tile_h * overlap)
+            x1 = min(prect.x1, prect.x0 + (c_i + 1) * tile_w + tile_w * overlap)
+            y1 = min(prect.y1, prect.y0 + (r_i + 1) * tile_h + tile_h * overlap)
+            clip = pymupdf.Rect(x0, y0, x1, y1)
+
+            pix = page.get_pixmap(clip=clip, matrix=pymupdf.Matrix(scale, scale), annots=False, alpha=False)
+            img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("L")
+            img = ImageOps.autocontrast(img)
+
+            try:
+                data = engine.image_to_data(img, config=OCR_WHITELIST_CFG, output_type=engine.Output.DICT)
+            except Exception:
+                continue
+
+            n = len(data.get("text", []))
+            for i in range(n):
+                raw_txt = (data["text"][i] or "").strip()
+                if not raw_txt:
+                    continue
+                norm_txt = _normalize_ocr_tree_token(raw_txt)
+                if not SUFFIX_RE.search(norm_txt):
+                    continue
+                left = float(data["left"][i])
+                top = float(data["top"][i])
+                w = float(data["width"][i])
+                h = float(data["height"][i])
+                if w <= 0 or h <= 0:
+                    continue
+
+                # Map tile pixel coords back to PDF page points
+                px0 = clip.x0 + left / scale
+                py0 = clip.y0 + top / scale
+                px1 = clip.x0 + (left + w) / scale
+                py1 = clip.y0 + (top + h) / scale
+                cx = (px0 + px1) / 2.0
+                cy = (py0 + py1) / 2.0
+
+                # Deduplicate detections in overlapping tile margins
+                dup = False
+                for stxt, scx, scy in seen_boxes:
+                    if stxt == norm_txt and abs(cx - scx) < 12.0 and abs(cy - scy) < 12.0:
+                        dup = True
+                        break
+                if not dup:
+                    seen_boxes.append((norm_txt, cx, cy))
+                    found.append((norm_txt, pymupdf.Rect(px0, py0, px1, py1)))
+
+    try:
+        cache_file.write_text(
+            json.dumps(
+                [{"t": t, "r": [r.x0, r.y0, r.x1, r.y1]} for t, r in found],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+    return found
 
 
 def _canonical_suffix(text: str) -> tuple[str, int] | None:
@@ -125,8 +296,12 @@ def _is_vertical_table_column(hits: dict[str, pymupdf.Rect]) -> bool:
     return x_span < 20.0 and y_span > 80.0
 
 
-def _extract_page_labels(page: pymupdf.Page) -> tuple[list[tuple[str, pymupdf.Rect]], bool]:
-    """Extract (label_text, rect) from AutoCAD SHX annotations or regular words.
+def _extract_page_labels(
+    pdf_path: Path,
+    page: pymupdf.Page,
+    page_index: int,
+) -> tuple[list[tuple[str, pymupdf.Rect]], bool]:
+    """Extract (label_text, rect) from AutoCAD SHX annotations, vector words, or OCR fallback.
 
     Returns (labels, has_shx_annots).
     """
@@ -139,12 +314,17 @@ def _extract_page_labels(page: pymupdf.Page) -> tuple[list[tuple[str, pymupdf.Re
     if labels:
         return labels, True
 
-    # 2. Regular PDF text words (fallback if a CAD map uses TrueType text instead of SHX)
+    # 2. Regular PDF text words (if CAD map uses TrueType text instead of SHX)
     for w in page.get_text("words") or []:
         txt = (w[4] or "").strip()
         if txt and SUFFIX_RE.search(txt):
             labels.append((txt, pymupdf.Rect(w[0], w[1], w[2], w[3])))
-    return labels, False
+    if labels:
+        return labels, False
+
+    # 3. Tiled high-resolution Tesseract OCR fallback (for stroked CAD vector text or scanned maps)
+    ocr_labels = _extract_page_labels_ocr(pdf_path, page, page_index)
+    return ocr_labels, False
 
 
 def _match_tree_in_labels(
@@ -343,7 +523,7 @@ def extract_location_plans(
             for pno, page in enumerate(doc):
                 if _is_table_report_page(page):
                     continue
-                labels, has_shx = _extract_page_labels(page)
+                labels, has_shx = _extract_page_labels(pdf_path, page, pno)
                 if not labels:
                     continue
                 hits: dict[str, pymupdf.Rect] = {}
