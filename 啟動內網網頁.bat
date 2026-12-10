@@ -6,7 +6,7 @@ title Form 3 Routine Report - 內網網頁服務 (Port 8768)
 
 if not exist ".venv\Scripts\python.exe" (
   echo 正在建立 Python 虛擬環境...
-  py -3 -m venv .venv || python -m venv .venv
+  py -3.12 -m venv .venv 2>nul || py -3.14 -m venv .venv 2>nul || py -3.13 -m venv .venv 2>nul || py -3 -m venv .venv || python -m venv .venv
 )
 
 echo 正在確認套件...

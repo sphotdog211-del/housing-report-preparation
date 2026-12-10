@@ -54,6 +54,7 @@ _WIN_CREATE_NO_WINDOW = 0x08000000
 
 _RAPIDOCR_LOCK = threading.Lock()
 _RAPIDOCR_ENGINE: Any = None
+_RAPIDOCR_BACKEND: str = ""  # "rapidocr_v3" | "rapidocr_onnxruntime" | ""
 _RAPIDOCR_IMPORT_CHECKED = False
 _RAPIDOCR_IMPORT_OK = False
 
@@ -64,42 +65,99 @@ OCG_EXCLUDE_KEYWORDS = ("$0$", "boundary", "brounday", "title", "bmap", "base", 
 # ── OCR Engine Discovery (RapidOCR Primary + Tesseract Fallback) ─────────────
 
 
-def _is_rapidocr_available() -> bool:
-    """Return True if rapidocr_onnxruntime + numpy are importable."""
-    global _RAPIDOCR_IMPORT_CHECKED, _RAPIDOCR_IMPORT_OK
+def _detect_rapidocr_backend() -> str:
+    """Detect whether modern 'rapidocr' (v3, PP-OCRv6) or legacy 'rapidocr_onnxruntime' (PP-OCRv4) is usable."""
+    global _RAPIDOCR_IMPORT_CHECKED, _RAPIDOCR_IMPORT_OK, _RAPIDOCR_BACKEND
     if not _RAPIDOCR_IMPORT_CHECKED:
         with _RAPIDOCR_LOCK:
             if not _RAPIDOCR_IMPORT_CHECKED:
-                try:
-                    import rapidocr_onnxruntime  # noqa: F401
+                backend = ""
+                if np is not None:
+                    try:
+                        import onnxruntime  # noqa: F401
+                        from rapidocr import RapidOCR as _R3  # noqa: F401
 
-                    _RAPIDOCR_IMPORT_OK = np is not None
-                except Exception:
-                    _RAPIDOCR_IMPORT_OK = False
+                        backend = "rapidocr_v3"
+                    except Exception:
+                        try:
+                            import rapidocr_onnxruntime  # noqa: F401
+
+                            backend = "rapidocr_onnxruntime"
+                        except Exception:
+                            backend = ""
+                _RAPIDOCR_BACKEND = backend
+                _RAPIDOCR_IMPORT_OK = bool(backend)
                 _RAPIDOCR_IMPORT_CHECKED = True
-    return _RAPIDOCR_IMPORT_OK
+    return _RAPIDOCR_BACKEND
+
+
+def _is_rapidocr_available() -> bool:
+    """Return True if rapidocr (+ onnxruntime) or rapidocr_onnxruntime is importable."""
+    return bool(_detect_rapidocr_backend())
 
 
 def _get_rapidocr() -> Any:
-    """Return a cached thread-safe RapidOCR (PP-OCRv4 ONNX) instance tuned for CAD plans."""
+    """Return a cached thread-safe RapidOCR instance tuned for CAD plans (supports v3 PP-OCRv6 & legacy v1 PP-OCRv4)."""
     global _RAPIDOCR_ENGINE
-    if not _is_rapidocr_available():
+    backend = _detect_rapidocr_backend()
+    if not backend:
         return None
     if _RAPIDOCR_ENGINE is None:
         with _RAPIDOCR_LOCK:
             if _RAPIDOCR_ENGINE is None:
-                from rapidocr_onnxruntime import RapidOCR
+                if backend == "rapidocr_v3":
+                    from rapidocr import RapidOCR
 
-                # det_limit_side_len=1600 prevents DBNet from downscaling 1500px CAD tiles
-                _RAPIDOCR_ENGINE = RapidOCR(
-                    det_limit_side_len=1600,
-                    det_limit_type="max",
-                    det_db_thresh=0.25,
-                    det_db_box_thresh=0.40,
-                    det_db_unclip_ratio=1.8,
-                    use_angle_cls=True,
-                )
+                    _RAPIDOCR_ENGINE = RapidOCR(
+                        params={
+                            "Global.use_cls": True,
+                            "Global.log_level": "error",
+                            "Det.limit_side_len": 1600,
+                            "Det.limit_type": "max",
+                            "Det.thresh": 0.25,
+                            "Det.box_thresh": 0.40,
+                            "Det.unclip_ratio": 1.8,
+                        }
+                    )
+                else:
+                    from rapidocr_onnxruntime import RapidOCR
+
+                    # det_limit_side_len=1600 prevents DBNet from downscaling 1500px CAD tiles
+                    _RAPIDOCR_ENGINE = RapidOCR(
+                        det_limit_side_len=1600,
+                        det_limit_type="max",
+                        det_db_thresh=0.25,
+                        det_db_box_thresh=0.40,
+                        det_db_unclip_ratio=1.8,
+                        use_angle_cls=True,
+                    )
     return _RAPIDOCR_ENGINE
+
+
+def _invoke_rapidocr(engine: Any, arr: Any) -> list[tuple[Any, str, float]]:
+    """Invoke either rapidocr v3 (RapidOCROutput) or legacy rapidocr_onnxruntime (list, elapse) uniformly."""
+    raw = engine(arr)
+    if raw is None:
+        return []
+    # Modern rapidocr v3 returns a RapidOCROutput object with .boxes, .txts, .scores
+    if hasattr(raw, "boxes") and hasattr(raw, "txts"):
+        boxes = raw.boxes
+        txts = raw.txts or ()
+        scores = raw.scores or ()
+        if boxes is None or len(txts) == 0:
+            return []
+        items: list[tuple[Any, str, float]] = []
+        for idx, txt in enumerate(txts):
+            if idx >= len(boxes):
+                break
+            sc = float(scores[idx]) if idx < len(scores) and scores[idx] is not None else 1.0
+            items.append((boxes[idx], str(txt or ""), sc))
+        return items
+    # Legacy rapidocr_onnxruntime returns (result_list, elapse_list)
+    if isinstance(raw, tuple) and len(raw) >= 1:
+        res = raw[0] or []
+        return [(box, str(txt or ""), float(score) if score is not None else 1.0) for box, txt, score in res]
+    return []
 
 
 def _tesseract_off_path() -> list[Path]:
@@ -230,25 +288,34 @@ def _run_tesseract_tsv(img: Image.Image, cmd: str, off_path: bool) -> dict[str, 
 
 def get_ocr_status() -> dict[str, object]:
     """Return diagnostic status of the available OCR engine (RapidOCR preferred over Tesseract)."""
+    import sys
+
     if _is_rapidocr_available():
+        backend = _detect_rapidocr_backend()
+        label = "RapidOCR (PP-OCRv6)" if backend == "rapidocr_v3" else "RapidOCR (PP-OCRv4)"
         return {
             "available": True,
             "engine": "rapidocr",
-            "path": "rapidocr-onnxruntime (PP-OCRv4)",
-            "reason": "RapidOCR (PP-OCRv4) 已就緒",
+            "path": f"{backend} ({label})",
+            "reason": f"{label} 已就緒",
         }
     cmd, _ = _find_tesseract_bin()
     if cmd:
+        reason = (
+            "Tesseract 備援中（目前為 Python 3.15，建議用 Python 3.12–3.14 建立 .venv 以啟用 RapidOCR）"
+            if sys.version_info >= (3, 15)
+            else "已就緒"
+        )
         return {
             "available": True,
             "engine": "tesseract",
             "path": cmd,
-            "reason": "已就緒",
+            "reason": reason,
         }
     return {
         "available": False,
         "engine": "none",
-        "reason": "尚未安裝 RapidOCR（rapidocr-onnxruntime）或 Tesseract OCR 程式",
+        "reason": "尚未安裝 RapidOCR（rapidocr + onnxruntime，支援 Python 3.11–3.14）或 Tesseract OCR 程式",
     }
 
 
@@ -477,7 +544,7 @@ def _run_rapidocr_tiled_pass(
                 continue
 
             try:
-                res, _ = engine(arr)
+                res = _invoke_rapidocr(engine, arr)
             except Exception:
                 continue
             if not res:
