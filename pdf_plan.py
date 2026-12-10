@@ -344,45 +344,67 @@ def _fix_ocr_digits(digits: str) -> str:
 
 
 def _normalize_ocr_tree_token(raw: str) -> str:
-    """Fix common OCR confusions, missing hyphens, and leader-line stubs on CAD tree IDs.
+    """Fix common OCR confusions, wall-line-occluded 'T', missing hyphens, and leader-line stubs on CAD tree IDs.
 
     Examples:
+    - 'STA-0006'    -> 'STA-T0006'  ('T' covered by building/boundary line)
+    - 'STA|0006'    -> 'STA-T0006'  (wall line read as pipe/space)
     - 'T0O07'       -> 'T0007'
     - 'CO-10023'    -> 'CO-T0023'
     - 'HAHQT034'    -> 'HAHQ-T034'  (missing hyphen)
     - 'C-CO-T0025'  -> 'CO-T0025'   (leader-line stub on left)
     - 'HAHQ-T031-'  -> 'HAHQ-T031'  (leader-line stub on right)
     """
-    s = re.sub(r"[^A-Za-z0-9/\-]", "", (raw or "").upper()).strip("-")
+    cleaned = re.sub(r"[\s_|:\\.,;~]+", "-", (raw or "").strip().upper())
+    s = re.sub(r"[^A-Z0-9/\-]", "", cleaned)
+    s = re.sub(r"-{2,}", "-", s).strip("-")
     if not s:
         return ""
 
     # Collapse hyphen between T/A and tree digits (e.g. 'T-0201' -> 'T0201', 'KNM-T-0201' -> 'KNM-T0201')
     s = re.sub(r"(^|-)([TA])-(\d{2,5})$", r"\1\2\3", s)
 
-    # Strip spurious 1-char leader-line stub before an estate prefix (e.g. 'C-CO-T0025' -> 'CO-T0025')
+    # Strip spurious 1-char leader-line stub before an estate prefix (e.g. 'C-CO-T0025' -> 'CO-T0025', 'C-STA-0006' -> 'STA-0006')
     if s.count("-") >= 2:
         parts = [p for p in s.split("-") if p]
-        if len(parts) >= 3 and len(parts[-2]) >= 2 and re.match(r"^[TA1I][0-9OILSBQD]{2,5}[A-Z]?$", parts[-1]):
+        if (
+            len(parts) >= 3
+            and len(parts[-2]) >= 2
+            and re.match(r"^(?:[TA1IL7/][0-9OILSBQD]{2,5}|[0-9OILSBQD]{3,5})[A-Z]?$", parts[-1])
+        ):
             s = f"{parts[-2]}-{parts[-1]}"
 
-    # 1. Hyphenated form: PREFIX-T0023 (tolerates T misread as 1/I, trailing stray char)
-    m = re.match(r"^([A-Z0-9/]{1,7}-)([TA1I])([0-9OILSBQD]{2,5})[A-Z]?$", s)
+    # 1. Hyphenated form: PREFIX-T0023 (tolerates T misread as 1/I/L/7// due to crossing CAD line)
+    m = re.match(r"^([A-Z0-9/]{1,7}-)([TA1IL7/])([0-9OILSBQD]{2,5})[A-Z]?$", s)
     if m:
         prefix, letter, digits = m.groups()
-        if letter in ("1", "I") and len(digits) >= 3 and digits[0] in ("0", "O", "Q", "D"):
+        if letter in ("L", "7", "/") and len(digits) >= 3:
+            letter = "T"
+        elif letter in ("1", "I") and (
+            len(digits) >= 4 or (len(digits) == 3 and digits[0] in ("0", "O", "Q", "D"))
+        ):
             letter = "T"
         if letter in ("T", "A"):
             return f"{prefix}{letter}{_fix_ocr_digits(digits)}"
 
-    # 2. Missing-hyphen form from deep OCR: HAHQT034 -> HAHQ-T034, COT0025 -> CO-T0025
+    # 2. Wall-line occluded 'T' with hyphen: STA-0006 -> STA-T0006, KNM-0201 -> KNM-T0201, H/PMG-0007 -> H/PMG-T0007
+    m_occ = re.match(r"^([A-Z][A-Z0-9/]{1,6})-([0-9OILSBQD]{3,5})[A-Z]?$", s)
+    if m_occ:
+        prefix, digits = m_occ.groups()
+        return f"{prefix}-T{_fix_ocr_digits(digits)}"
+
+    # 3. Missing-hyphen form from deep OCR: HAHQT034 -> HAHQ-T034, STA0006 -> STA-T0006
     if "-" not in s:
-        m_nh = re.match(r"^([A-Z][A-Z0-9/]{1,6})([TA])([0-9OILSBQD]{3,5})[A-Z]?$", s)
+        m_nh = re.match(r"^([A-Z][A-Z0-9/]{1,6})(T)([0-9OILSBQD]{3,5})[A-Z]?$", s)
         if m_nh:
             prefix, letter, digits = m_nh.groups()
             return f"{prefix}-{letter}{_fix_ocr_digits(digits)}"
+        m_nh_occ = re.match(r"^([A-Z]{2,5})(0[0-9OILSBQD]{2,4})$", s)
+        if m_nh_occ:
+            prefix, digits = m_nh_occ.groups()
+            return f"{prefix}-T{_fix_ocr_digits(digits)}"
 
-    # 3. Prefixless form: T0061, T0O07, TQ144
+    # 4. Prefixless form: T0061, T0O07, TQ144
     m2 = re.match(r"^([TA])([0-9OILSBQD]{2,5})$", s)
     if m2:
         letter, digits = m2.groups()
@@ -547,6 +569,131 @@ def _all_targets_found_on_main_map(
     return all(_match_tree_in_labels(tid, main_labels, allow_fuzzy_prefix=True) is not None for tid in targets)
 
 
+def _extract_region_labels_from_rapidocr(
+    res: list[tuple[Any, str, float]],
+    clip: pymupdf.Rect,
+    scale: float,
+) -> list[tuple[str, pymupdf.Rect]]:
+    """Convert raw RapidOCR tile detections into PDF-space tree labels, rejoining fragments split by CAD lines.
+
+    When a thick black building outline or road kerb cuts vertically/diagonally across a Tree ID (e.g.
+    `STA-T0195` split into `'STA-T01'` + `'195'`, or `KNM-T0201` split into `'KNM-'` + `'0201'`), this
+    rejoins horizontally adjacent/overlapping fragments on the same baseline and suppresses the truncated
+    left half so `'STA-T01'` cannot masquerade as a false `STA-T0001`.
+    """
+    parsed: list[dict[str, Any]] = []
+    for box, raw_txt, score in res:
+        sc = float(score) if score is not None else 1.0
+        if sc < 0.38:
+            continue
+        txt = str(raw_txt or "").strip()
+        if not txt:
+            continue
+        xs = [float(pt[0]) for pt in box]
+        ys = [float(pt[1]) for pt in box]
+        if not xs or not ys:
+            continue
+        x0, x1 = min(xs), max(xs)
+        y0, y1 = min(ys), max(ys)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        parsed.append(
+            {
+                "txt": txt,
+                "x0": x0,
+                "y0": y0,
+                "x1": x1,
+                "y1": y1,
+                "cx": (x0 + x1) / 2.0,
+                "cy": (y0 + y1) / 2.0,
+                "h": y1 - y0,
+            }
+        )
+
+    suppressed_indices: set[int] = set()
+    joined_items: list[tuple[str, pymupdf.Rect]] = []
+
+    # Check horizontal pairs on the same text baseline that were split by a crossing CAD wall/road line
+    short_idxs = [
+        idx
+        for idx, it in enumerate(parsed)
+        if len(it["txt"]) <= 12 and re.search(r"[A-Za-z0-9]", it["txt"])
+    ]
+    for i in short_idxs:
+        a = parsed[i]
+        for j in short_idxs:
+            if i == j:
+                continue
+            b = parsed[j]
+            if a["cx"] >= b["cx"]:
+                continue
+            max_h = max(a["h"], b["h"], 1.0)
+            min_h = min(a["h"], b["h"])
+            if min_h / max_h < 0.45:
+                continue
+            if abs(a["cy"] - b["cy"]) > 0.55 * max_h:
+                continue
+            gap = b["x0"] - a["x1"]
+            if gap < -0.65 * max_h or gap > 1.15 * max_h:
+                continue
+
+            left = a["txt"].strip()
+            right = b["txt"].strip()
+            # Never glue two separate already-complete prefixed Tree IDs sitting side by side (e.g. STA-T0002 + STA-T0004)
+            right_norm = _normalize_ocr_tree_token(right)
+            if "-" in right_norm and _is_likely_tree_label(right_norm):
+                continue
+
+            cands: list[str] = [f"{left}{right}"]
+            # Overlap-deduplicated join when detection boxes slightly overlap across the shared character
+            # (e.g. 'STA-T01' [x1=95] + '195' [x0=87] -> 'STA-T0195')
+            if gap < 0.15 * max_h:
+                if len(left) >= 1 and len(right) >= 2 and left[-1].upper() == right[0].upper():
+                    cands.insert(0, f"{left}{right[1:]}")
+                if len(left) >= 2 and len(right) >= 3 and left[-2:].upper() == right[:2].upper():
+                    cands.insert(0, f"{left}{right[2:]}")
+            if re.match(r"^[A-Za-z/]{2,6}$", left) and re.match(r"^[TtAa0-9]", right):
+                cands.append(f"{left}-{right}")
+
+            ux0 = clip.x0 + min(a["x0"], b["x0"]) / scale
+            uy0 = clip.y0 + min(a["y0"], b["y0"]) / scale
+            ux1 = clip.x0 + max(a["x1"], b["x1"]) / scale
+            uy1 = clip.y0 + max(a["y1"], b["y1"]) / scale
+            urect = pymupdf.Rect(ux0, uy0, ux1, uy1)
+
+            matched_valid = False
+            seen_cands: set[str] = set()
+            for raw_cand in cands:
+                if len(raw_cand) > 13:
+                    continue
+                norm_c = _normalize_ocr_tree_token(raw_cand)
+                if norm_c and norm_c not in seen_cands and _is_likely_tree_label(norm_c):
+                    seen_cands.add(norm_c)
+                    joined_items.append((norm_c, urect))
+                    matched_valid = True
+
+            # If right fragment is a pure-digit continuation (e.g. '195' right after 'STA-T01'),
+            # suppress the truncated left fragment 'STA-T01' so it never misfires as 'STA-T0001'.
+            if matched_valid and re.match(r"^[0-9OILSBQD]{1,4}$", right.upper()):
+                suppressed_indices.add(i)
+
+    region_items: list[tuple[str, pymupdf.Rect]] = []
+    for idx, it in enumerate(parsed):
+        if idx in suppressed_indices:
+            continue
+        norm_txt = _normalize_ocr_tree_token(it["txt"])
+        if not SUFFIX_RE.search(norm_txt):
+            continue
+        px0 = clip.x0 + it["x0"] / scale
+        py0 = clip.y0 + it["y0"] / scale
+        px1 = clip.x0 + it["x1"] / scale
+        py1 = clip.y0 + it["y1"] / scale
+        region_items.append((norm_txt, pymupdf.Rect(px0, py0, px1, py1)))
+
+    region_items.extend(joined_items)
+    return region_items
+
+
 def _run_rapidocr_tiled_pass(
     page: pymupdf.Page,
     engine: Any,
@@ -639,24 +786,7 @@ def _run_rapidocr_tiled_pass(
                 tiles_out[tkey] = []
             continue
 
-        region_items: list[tuple[str, pymupdf.Rect]] = []
-        for box, raw_txt, score in res:
-            if score is not None and float(score) < 0.45:
-                continue
-            norm_txt = _normalize_ocr_tree_token(str(raw_txt or "").strip())
-            if not SUFFIX_RE.search(norm_txt):
-                continue
-            xs = [float(pt[0]) for pt in box]
-            ys = [float(pt[1]) for pt in box]
-            if not xs or not ys:
-                continue
-            px0 = clip.x0 + min(xs) / scale
-            py0 = clip.y0 + min(ys) / scale
-            px1 = clip.x0 + max(xs) / scale
-            py1 = clip.y0 + max(ys) / scale
-            if px1 <= px0 or py1 <= py0:
-                continue
-            region_items.append((norm_txt, pymupdf.Rect(px0, py0, px1, py1)))
+        region_items = _extract_region_labels_from_rapidocr(res, clip, scale)
 
         if tiles_out is not None:
             tiles_out[tkey] = region_items
@@ -770,7 +900,7 @@ def _extract_page_labels_ocr(
     are skipped immediately, and any future query for other regions resumes seamlessly from the cache.
     """
     use_rapid = _is_rapidocr_available()
-    engine_tag = "v4_rapid" if use_rapid else "v4_tess"
+    engine_tag = "v5_rapid" if use_rapid else "v5_tess"
     cache_file = _ocr_cache_path(pdf_path, page_index, engine_tag=engine_tag)
 
     cached_mode = ""
@@ -956,8 +1086,12 @@ def _is_likely_tree_label(text: str) -> bool:
 @dataclass
 class TreePoint:
     tree_id: str
-    x_frac: float  # 0.0 (left) .. 1.0 (right) within cropped image
-    y_frac: float  # 0.0 (top)  .. 1.0 (bottom) within cropped image
+    x_frac: float  # center X (0.0 .. 1.0) within cropped image
+    y_frac: float  # center Y (0.0 .. 1.0) within cropped image
+    x0_frac: float = 0.0  # left edge of Tree ID label box (0.0 .. 1.0)
+    y0_frac: float = 0.0  # top edge of Tree ID label box (0.0 .. 1.0)
+    x1_frac: float = 0.0  # right edge of Tree ID label box (0.0 .. 1.0)
+    y1_frac: float = 0.0  # bottom edge of Tree ID label box (0.0 .. 1.0)
 
 
 @dataclass
@@ -1387,10 +1521,11 @@ def _compute_crop_rect(
     min_crop_h = min(max(page_rect.height * 0.115, med_h * 12.0), max(page_rect.height * 0.155, 108.0))
 
     pad_x = max(span_w * 0.22, med_h * 4.5, page_rect.width * 0.032, 28.0)
+    pad_right = pad_x + max(med_h * 3.0, page_rect.width * 0.018, 16.0)
     pad_y = max(span_h * 0.24, med_h * 4.0, page_rect.height * 0.035, 24.0)
 
     x0 = min_x - pad_x
-    x1 = max_x + pad_x
+    x1 = max_x + pad_right
     y0 = min_y - pad_y
     y1 = max_y + pad_y
 
@@ -1749,16 +1884,26 @@ def extract_location_plans(
                 png_bytes = pix.tobytes("png")
 
                 points: list[TreePoint] = []
+                cw = max(crop_rect.width, 1.0)
+                ch = max(crop_rect.height, 1.0)
                 for tid, rect in cluster:
                     cx = (rect.x0 + rect.x1) / 2.0
                     cy = (rect.y0 + rect.y1) / 2.0
-                    xf = (cx - crop_rect.x0) / max(crop_rect.width, 1.0)
-                    yf = (cy - crop_rect.y0) / max(crop_rect.height, 1.0)
+                    xf = (cx - crop_rect.x0) / cw
+                    yf = (cy - crop_rect.y0) / ch
+                    x0f = min(max((rect.x0 - crop_rect.x0) / cw, 0.0), 1.0)
+                    y0f = min(max((rect.y0 - crop_rect.y0) / ch, 0.0), 1.0)
+                    x1f = min(max((rect.x1 - crop_rect.x0) / cw, 0.0), 1.0)
+                    y1f = min(max((rect.y1 - crop_rect.y0) / ch, 0.0), 1.0)
                     points.append(
                         TreePoint(
                             tree_id=tid,
                             x_frac=min(max(xf, 0.02), 0.98),
                             y_frac=min(max(yf, 0.02), 0.98),
+                            x0_frac=x0f,
+                            y0_frac=y0f,
+                            x1_frac=x1f,
+                            y1_frac=y1f,
                         )
                     )
                     if tid not in result.matched_trees:

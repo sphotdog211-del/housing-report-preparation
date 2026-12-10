@@ -50,9 +50,11 @@ NS = {
 
 MAX_PLAN_WIDTH_EMU = 6120765  # ~6.69 inches (matches Finished Template)
 MAX_PLAN_HEIGHT_EMU = 4500000  # ~4.92 inches per regional image (matches Finished Template 4:3 close-up crops)
-ARROW_CX_EMU = 380000  # ~0.42 in
-ARROW_CY_EMU = 210000  # ~0.23 in
-TIP_GAP_EMU = 35000  # slight gap so arrowhead points right at the label without covering it
+ARROW_CX_EMU = 340000  # ~0.37 in horizontal arrow length
+ARROW_CY_EMU = 18000  # ~0.02 in (~1.4 pt, visually horizontal '<-' pointing straight at end of Tree ID)
+ARROW_DIAG_CX_EMU = 290000  # fallback diagonal corner arrow width when both left & right collide
+ARROW_DIAG_CY_EMU = 150000  # fallback diagonal corner arrow height
+TIP_GAP_EMU = 42000  # ~0.046 in clear gap between Tree ID edge and arrowhead tip
 
 DATE_PLACEHOLDER_RE = re.compile(r"xx\s*/\s*xx\s*/\s*\d{4}", re.IGNORECASE)
 
@@ -315,6 +317,74 @@ def _make_inline_image_run(r_id: str, cx: int, cy: int, docpr_id: int, name: str
     return etree.fromstring(xml)
 
 
+def _rect_overlap_area(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
+    ix0 = max(a[0], b[0])
+    iy0 = max(a[1], b[1])
+    ix1 = min(a[2], b[2])
+    iy1 = min(a[3], b[3])
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0
+    return (ix1 - ix0) * (iy1 - iy0)
+
+
+def _choose_arrow_placement(
+    box: tuple[int, int, int, int],
+    img_cx: int,
+    img_cy: int,
+    avoid_boxes: list[tuple[int, int, int, int]],
+) -> tuple[int, int, int, int, str, str]:
+    """Choose (pos_x, pos_y, cx, cy, flip_h, flip_v) placing the arrow OUTSIDE the Tree ID box.
+
+    Priority 1 (default): Horizontally right behind the end of the Tree ID (`STA-T0004  <-`),
+    pointing left straight at the right edge of the Tree ID without touching any characters.
+    Priority 2: Horizontally in front (left) of the Tree ID (`->  STA-T0004`) if near right border
+    or if another target Tree ID sits immediately to the right.
+    Priority 3/4: Corner diagonal (`↙` from top-right or `↖` from bottom-right) outside the label box.
+    """
+    bx0, by0, bx1, by1 = box
+    byc = (by0 + by1) // 2
+    h_cx = ARROW_CX_EMU
+    h_cy = ARROW_CY_EMU
+    d_cx = ARROW_DIAG_CX_EMU
+    d_cy = ARROW_DIAG_CY_EMU
+    diag_gap = max(22000, TIP_GAP_EMU // 2)
+
+    candidates: list[tuple[int, int, int, int, str, str]] = [
+        # 1. Behind / right of Tree ID, pointing left ('<-')
+        (bx1 + TIP_GAP_EMU, max(0, min(img_cy - h_cy, byc - h_cy // 2)), h_cx, h_cy, "1", "1"),
+        # 2. Front / left of Tree ID, pointing right ('->')
+        (bx0 - TIP_GAP_EMU - h_cx, max(0, min(img_cy - h_cy, byc - h_cy // 2)), h_cx, h_cy, "0", "0"),
+        # 3. Top-right of Tree ID, pointing down-left ('↙' at top-right corner)
+        (bx1 + diag_gap, by0 - diag_gap - d_cy, d_cx, d_cy, "1", "0"),
+        # 4. Bottom-right of Tree ID, pointing up-left ('↖' at bottom-right corner)
+        (bx1 + diag_gap, by1 + diag_gap, d_cx, d_cy, "1", "1"),
+        # 5. Top-left of Tree ID, pointing down-right ('↘' at top-left corner)
+        (bx0 - diag_gap - d_cx, by0 - diag_gap - d_cy, d_cx, d_cy, "0", "0"),
+        # 6. Bottom-left of Tree ID, pointing up-right ('↗' at bottom-left corner)
+        (bx0 - diag_gap - d_cx, by1 + diag_gap, d_cx, d_cy, "0", "1"),
+    ]
+
+    best_cand: tuple[int, int, int, int, str, str] | None = None
+    best_penalty: tuple[int, int, int] | None = None
+
+    for idx, cand in enumerate(candidates):
+        px, py, cx, cy, fh, fv = cand
+        in_bounds = 0 if (0 <= px and px + cx <= img_cx and 0 <= py and py + cy <= img_cy) else 1
+        cpx = max(0, min(img_cx - cx, px))
+        cpy = max(0, min(img_cy - cy, py))
+        arect = (cpx, cpy - 20000, cpx + cx, cpy + cy + 20000)
+        overlap = sum(_rect_overlap_area(arect, ob) for ob in avoid_boxes)
+        penalty = (overlap, in_bounds, idx)
+        if best_penalty is None or penalty < best_penalty:
+            best_penalty = penalty
+            best_cand = (cpx, cpy, cx, cy, fh, fv)
+            if penalty == (0, 0, 0):
+                break
+
+    assert best_cand is not None
+    return best_cand
+
+
 def _make_red_arrow_run(
     tip_x: int,
     tip_y: int,
@@ -323,26 +393,17 @@ def _make_red_arrow_run(
     docpr_id: int,
     rel_height: int,
     tree_label: str,
+    *,
+    label_box: tuple[int, int, int, int] | None = None,
+    avoid_boxes: list[tuple[int, int, int, int]] | None = None,
+    placed_arrows_out: list[tuple[int, int, int, int]] | None = None,
 ) -> etree._Element:
-    """Build a native draggable Word red DrawingML arrow pointing to (tip_x, tip_y)."""
-    cx = ARROW_CX_EMU
-    cy = ARROW_CY_EMU
-
-    # Choose quadrant so the arrow stays cleanly inside the image bounds.
-    # Default: tail at bottom-right, tip at top-left (flipH=1, flipV=1) — matches CSWE Finished Template.
-    if tip_x + cx + TIP_GAP_EMU <= img_cx:
-        flip_h = "1"
-        pos_x = tip_x + TIP_GAP_EMU
-    else:
-        flip_h = "0"
-        pos_x = max(0, tip_x - cx - TIP_GAP_EMU)
-
-    if tip_y + cy + TIP_GAP_EMU <= img_cy:
-        flip_v = "1"
-        pos_y = tip_y + TIP_GAP_EMU
-    else:
-        flip_v = "0"
-        pos_y = max(0, tip_y - cy - TIP_GAP_EMU)
+    """Build a native draggable Word red DrawingML arrow placed cleanly behind the Tree ID without occlusion."""
+    box = label_box if label_box is not None else (tip_x, tip_y, tip_x, tip_y)
+    obstacles = list(avoid_boxes) if avoid_boxes is not None else [box]
+    pos_x, pos_y, cx, cy, flip_h, flip_v = _choose_arrow_placement(box, img_cx, img_cy, obstacles)
+    if placed_arrows_out is not None:
+        placed_arrows_out.append((pos_x, pos_y - 18000, pos_x + cx, pos_y + cy + 18000))
 
     safe_name = re.sub(r"[^A-Za-z0-9_\- ]+", "", f"Arrow {tree_label}")
 
@@ -360,7 +421,7 @@ def _make_red_arrow_run(
             <wp:posOffset>{pos_y}</wp:posOffset>
           </wp:positionV>
           <wp:extent cx="{cx}" cy="{cy}"/>
-          <wp:effectExtent l="57150" t="38100" r="65405" b="114935"/>
+          <wp:effectExtent l="57150" t="38100" r="65405" b="57150"/>
           <wp:wrapNone/>
           <wp:docPr id="{docpr_id}" name="{safe_name}"/>
           <wp:cNvGraphicFramePr/>
@@ -517,6 +578,22 @@ def build_form3_docx(
         spacing.set(_w("before"), "60")
         spacing.set(_w("after"), "60")
 
+        # Precompute all Tree ID bounding boxes in EMU so arrows never overlap any Tree ID or neighbor arrow
+        label_boxes_emu: list[tuple[int, int, int, int]] = []
+        for pt in crop.tree_points:
+            tx = int(round(pt.x_frac * img_cx))
+            ty = int(round(pt.y_frac * img_cy))
+            if pt.x1_frac > pt.x0_frac or pt.y1_frac > pt.y0_frac:
+                bx0 = int(round(pt.x0_frac * img_cx))
+                by0 = int(round(pt.y0_frac * img_cy))
+                bx1 = max(bx0 + 1, int(round(pt.x1_frac * img_cx)))
+                by1 = max(by0 + 1, int(round(pt.y1_frac * img_cy)))
+            else:
+                bx0, by0, bx1, by1 = tx, ty, tx, ty
+            label_boxes_emu.append((bx0, by0, bx1, by1))
+
+        placed_arrows_emu: list[tuple[int, int, int, int]] = []
+
         # Add anchored draggable red arrows in the SAME paragraph as the inline image
         for pt_i, pt in enumerate(crop.tree_points):
             tip_x = int(round(pt.x_frac * img_cx))
@@ -532,6 +609,9 @@ def build_form3_docx(
                     docpr_id=arrow_docpr_id,
                     rel_height=rel_height_base + idx * 1000 + pt_i * 10,
                     tree_label=pt.tree_id,
+                    label_box=label_boxes_emu[pt_i],
+                    avoid_boxes=label_boxes_emu + placed_arrows_emu,
+                    placed_arrows_out=placed_arrows_emu,
                 )
             )
 

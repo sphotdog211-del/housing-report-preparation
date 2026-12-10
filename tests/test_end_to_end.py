@@ -505,7 +505,7 @@ def test_title_block_text_does_not_skip_ocr_and_prefix_matching(tmp_path: Path, 
 
     # Empty OCR pass must NOT poison the disk cache
     monkeypatch.undo()
-    cache_file = pdf_plan._ocr_cache_path(pdf_file, 0, engine_tag="v4_tess")
+    cache_file = pdf_plan._ocr_cache_path(pdf_file, 0, engine_tag="v5_tess")
     cache_file.unlink(missing_ok=True)
     monkeypatch.setattr(pdf_plan, "_is_rapidocr_available", lambda: False)
     monkeypatch.setattr(pdf_plan, "_find_tesseract_bin", lambda: ("/usr/bin/tesseract", False))
@@ -1171,3 +1171,58 @@ def test_regional_closeup_splitting_and_incremental_region_ocr_cache(tmp_path: P
     finally:
         pdf_plan.set_ocr_cache_dir(None)
 
+
+def test_wall_line_occluded_and_split_tree_id_recovery_and_behind_label_arrows():
+    """Verify Sheung Tak STA-0006 / STA-T01+195 wall-line recovery and behind-Tree-ID non-occluding arrows."""
+    import pymupdf
+    import docx_builder
+    import pdf_plan
+
+    # 1. Wall-line occluded 'T' & separator recovery
+    assert pdf_plan._normalize_ocr_tree_token("STA-0006") == "STA-T0006"
+    assert pdf_plan._normalize_ocr_tree_token("STA|0006") == "STA-T0006"
+    assert pdf_plan._normalize_ocr_tree_token("STA 0006") == "STA-T0006"
+    assert pdf_plan._normalize_ocr_tree_token("STA0006") == "STA-T0006"
+    assert pdf_plan._normalize_ocr_tree_token("STA-70006") == "STA-T0006"
+    assert pdf_plan._normalize_ocr_tree_token("KNM-0201") == "KNM-T0201"
+
+    # 2. Split horizontal fragments across road/wall lines (from real Sheung Tak screenshot)
+    raw_res = [
+        ([[190, 89], [270, 89], [270, 115], [190, 115]], "STA-0006", 0.999),
+        ([[40, 103], [95, 103], [95, 126], [40, 126]], "STA-T01", 0.903),
+        ([[87, 105], [115, 105], [115, 124], [87, 124]], "195", 0.997),
+        ([[48, 149], [142, 149], [142, 177], [48, 177]], "STA-T0002", 0.978),
+        ([[204, 136], [303, 136], [303, 175], [204, 175]], "STA-T0004", 0.988),
+    ]
+    recovered = pdf_plan._extract_region_labels_from_rapidocr(
+        raw_res, pymupdf.Rect(0, 0, 680, 360), 1.0
+    )
+    tokens = {t for t, _ in recovered}
+    assert "STA-T0006" in tokens
+    assert "STA-T0195" in tokens
+    # Truncated left fragment 'STA-T01' must be suppressed, and neighboring STA-T0002 + STA-T0004 must NOT glue together
+    assert "STA-T01" not in tokens
+    assert not any("T0002" in t and "T0004" in t for t in tokens)
+
+    # 3. Behind-label ('放在 Tree ID 的後面') arrow placement never overlaps the Tree ID box
+    img_cx, img_cy = 6120765, 3400000
+    box_t0004 = (2000000, 1300000, 2850000, 1540000)
+    box_t0003_below = (2050000, 1720000, 2900000, 1960000)
+    obstacles = [box_t0004, box_t0003_below]
+
+    px, py, cx, cy, fh, fv = docx_builder._choose_arrow_placement(box_t0004, img_cx, img_cy, obstacles)
+    # Default placement: horizontally right behind box_t0004 (px >= bx1 + TIP_GAP_EMU), pointing left (flipH='1')
+    assert px >= box_t0004[2] + docx_builder.TIP_GAP_EMU
+    assert fh == "1"
+    assert docx_builder._rect_overlap_area((px, py, px + cx, py + cy), box_t0004) == 0
+    assert docx_builder._rect_overlap_area((px, py, px + cx, py + cy), box_t0003_below) == 0
+
+    # When another target Tree ID sits immediately to the right of box_t0004, arrow moves to the left ('->') without overlapping either!
+    box_right_neighbor = (2900000, 1300000, 3700000, 1540000)
+    px2, py2, cx2, cy2, fh2, _fv2 = docx_builder._choose_arrow_placement(
+        box_t0004, img_cx, img_cy, [box_t0004, box_right_neighbor]
+    )
+    assert px2 + cx2 <= box_t0004[0] - docx_builder.TIP_GAP_EMU
+    assert fh2 == "0"
+    assert docx_builder._rect_overlap_area((px2, py2, px2 + cx2, py2 + cy2), box_t0004) == 0
+    assert docx_builder._rect_overlap_area((px2, py2, px2 + cx2, py2 + cy2), box_right_neighbor) == 0
