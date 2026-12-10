@@ -4,7 +4,8 @@
 
 - **自動讀取內網最新 Excel（唯讀複製、不鎖檔）**：
   - 每日工作表（`ALL attendance GA.xlsx`）：按選定日期讀取當日屋邨與樹號，自動只篩選純 `修` 項目（排除 `斬`、`噴藥`、`扶樹`、`修+噴藥` 等）。
-  - `Referral SummaryTable_*.xlsx`：自動抓取最新日期版本，比對 Referral 樹號並顯示 `Case No.` 與 `Date of Referral`。
+  - `Referral SummaryTable_*.xlsx`：自動抓取最新日期版本，比對 Referral 樹號並顯示 `Case No.` 與 `Date of Referral`，同時讀取 `Actual Completion Date` / `Submitted Completion Report Form 03`。
+  - **Referral Word `After` 相片二次驗證 ＋ 已完工忽略名單**：可設定多組 `#Referral List` 根目錄（如新舊合約兩個路徑），依 `Item No.` 定位個案 Word，僅讀取 `word/document.xml` 檢查 `After` 欄是否已有完工相片；已完工項目自動記進 `completed_referrals.json` 並按完工日期防重覆出報，普通員工可唯讀檢視名單，管理員可刪除、建立伺服器備份快照、下載 JSON 備份與還原。
   - `TRAM/<前綴>/export_report_*.xlsx`：自動帶入 `Tree Species`（斜體）、`Aggregated DBH (mm)`、`Height (m)`、`Crown Spread (m)`。
 - **相片資料夾交叉核對**：
   - 支援 `\\diskstation\Photo\Tree Maintenance\GA\<YYYY-MM月>\<YYYYMMDD>\<中文邨名[ 同事簡寫]>\<TreeID 修[ KSxxxx]>`。

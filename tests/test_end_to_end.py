@@ -516,5 +516,374 @@ def test_title_block_text_does_not_skip_ocr_and_prefix_matching(tmp_path: Path, 
         doc2.close()
 
 
+def _make_synthetic_referral_docx(
+    path: Path,
+    summary_rows: list[tuple[str, str]],
+    photo_rows: list[tuple[str, bool, bool, str, str]],
+) -> None:
+    """Create a minimal Form 03 .docx for testing inspect_referral_docx.
+
+    summary_rows: [(tree_id, completion_date_text), ...]
+    photo_rows: [(tree_id_text, has_before_img, has_after_img, after_text, comp_date_text), ...]
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img_xml = "<w:drawing><a:blip/></w:drawing>"
+
+    sum_trs = [
+        "<w:tr>"
+        "<w:tc><w:p><w:r><w:t>Tree ID</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Tree Species</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Date of Completion (Note)</w:t></w:r></w:p></w:tc>"
+        "</w:tr>"
+    ]
+    for tid, dt in summary_rows:
+        sum_trs.append(
+            f"<w:tr>"
+            f"<w:tc><w:p><w:r><w:t>{tid}</w:t></w:r></w:p></w:tc>"
+            f"<w:tc><w:p><w:r><w:t>Ficus microcarpa</w:t></w:r></w:p></w:tc>"
+            f"<w:tc><w:p><w:r><w:t>{dt}</w:t></w:r></w:p></w:tc>"
+            f"</w:tr>"
+        )
+
+    photo_trs = [
+        "<w:tr><w:tc><w:tcPr><w:gridSpan w:val='4'/></w:tcPr><w:p><w:r><w:t>Photos showing the Mitigations</w:t></w:r></w:p></w:tc></w:tr>",
+        "<w:tr><w:tc><w:tcPr><w:gridSpan w:val='4'/></w:tcPr><w:p><w:r><w:t>The photos should be able to clearly illustrate the difference before and after the remedial action taken; and Corresponding date of completion MUST be provided.</w:t></w:r></w:p></w:tc></w:tr>",
+        "<w:tr>"
+        "<w:tc><w:p><w:r><w:t>Tree ID.</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Before</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>After</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>CompletionDate</w:t></w:r></w:p></w:tc>"
+        "</w:tr>",
+    ]
+    for tid_txt, has_before, has_after, after_txt, cdate_txt in photo_rows:
+        b_cell = f"<w:r>{img_xml}</w:r>" if has_before else ""
+        a_cell = (f"<w:r><w:t>{after_txt}</w:t></w:r>" if after_txt else "") + (
+            f"<w:r>{img_xml}</w:r>" if has_after else ""
+        )
+        photo_trs.append(
+            f"<w:tr>"
+            f"<w:tc><w:p><w:r><w:t>{tid_txt}</w:t></w:r></w:p></w:tc>"
+            f"<w:tc><w:p>{b_cell}</w:p></w:tc>"
+            f"<w:tc><w:p>{a_cell}</w:p></w:tc>"
+            f"<w:tc><w:p><w:r><w:t>{cdate_txt}</w:t></w:r></w:p></w:tc>"
+            f"</w:tr>"
+        )
+
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        "<w:body>"
+        f"<w:tbl>{''.join(sum_trs)}</w:tbl>"
+        f"<w:tbl>{''.join(photo_trs)}</w:tbl>"
+        "</w:body></w:document>"
+    )
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", doc_xml.encode("utf-8"))
+
+
+def test_referral_docx_after_photo_inspection(tmp_path: Path):
+    from referral_verifier import inspect_referral_docx
+
+    docx_path = tmp_path / "TSC_Form 03_multi.docx"
+    _make_synthetic_referral_docx(
+        docx_path,
+        summary_rows=[
+            ("LAO-T0105", "12/11/2026"),
+            ("LAO-T0106", "18/11/2026"),  # Date in summary table, but NO After photo!
+            ("LAO-T0107", ""),
+        ],
+        photo_rows=[
+            ("LAO-T0105", True, True, "12/11/202612/11/2026", "12/11/2026"),
+            ("LAO-T0106", True, False, "", ""),
+            ("LAO-T0107", True, False, "", ""),
+            ("", False, True, "15/11/202615/11/2026", ""),  # Vertically merged continuation row
+        ],
+    )
+
+    found = inspect_referral_docx(docx_path)
+    assert "LAO-T0105" in found
+    assert found["LAO-T0105"]["has_after_photo"] is True
+    assert found["LAO-T0105"]["completion_date"] == "2026-11-12"
+    # LAO-T0106 has no After photo -> must NOT be marked completed
+    assert "LAO-T0106" not in found
+    # LAO-T0107 got After photo on merged continuation row with glued date text
+    assert "LAO-T0107" in found
+    assert found["LAO-T0107"]["completion_date"] == "2026-11-15"
+
+
+def test_referral_word_fallback_cache_backfill_and_photo_priority(tmp_path: Path):
+    import openpyxl
+
+    # 1. Create Referral SummaryTable Excel with both KSxxxx (new contract) & numeric (old contract) items
+    ref_xlsx = tmp_path / "Referral SummaryTable_KE & KWS 20261203.xlsx"
+    wb_ref = openpyxl.Workbook()
+    ws = wb_ref.active
+    ws.title = "總"
+    ws.append(
+        [
+            "Item",
+            "Date of Referral",
+            "Estate",
+            "Case No.",
+            "Tree No.",
+            "Recommendation",
+            "Actual Completion Date",
+            "Submitted Completion Report Form 03",
+        ]
+    )
+    # KS0002: Excel NOT updated yet, but Word has After photo (completed 12/11/2026)
+    ws.append(["KS0002", date(2026, 10, 5), "Kai Yip Estate", "KY-2026-011", "KY-T0004", "Tree pruning", "", ""])
+    # 3304 (old contract numeric item): Excel NOT updated, Word in nested Finished Report has After photo (01/11/2026)
+    ws.append([3304, date(2026, 9, 20), "Kai Yip Estate", "KY-2026-005", "KY-T0005", "Tree pruning", "", ""])
+    # KS0010: Excel NOT updated, Word has NO After photo -> still active Referral
+    ws.append(["KS0010", date(2026, 10, 20), "Kai Yip Estate", "KY-2026-099", "KY-T0010", "Tree pruning", "", ""])
+    # KS0001: Excel ALREADY has Actual Completion Date 20/10/2026 -> ignored via Excel layer
+    ws.append(["KS0001", date(2026, 10, 1), "Kai Yip Estate", "KY-2026-001", "KY-T0001", "Tree pruning", date(2026, 10, 20), ""])
+    # KS0003: Word has After photo, but photo folder explicitly marks KS0099 -> stays Referral
+    ws.append(["KS0003", date(2026, 10, 2), "Kai Yip Estate", "KY-2026-003", "KY-T0003", "Tree pruning", "", ""])
+
+    ws_est = wb_ref.create_sheet("KE, KWS 分佈")
+    ws_est.append(["#", "Estate", "中文名", "Prefix"])
+    ws_est.append([1, "Kai Yip Estate", "啟業邨", "KY"])
+    wb_ref.save(ref_xlsx)
+
+    # 2. Create Attendance Excel with two dates: 2026-12-10 (later) and 2026-11-12 (exact KS0002 completion date)
+    att_xlsx = tmp_path / "ALL attendance GA.xlsx"
+    wb_att = openpyxl.Workbook()
+    ws_dec = wb_att.active
+    ws_dec.title = "12-2026GA"
+    ws_dec.append([date(2026, 12, 10), "Kai Yip Estate", "KY-T0004 修", "KY-T0005 修", "KY-T0010 修", "KY-T0001 修", "KY-T0003 修"])
+    ws_nov = wb_att.create_sheet("11-2026GA")
+    ws_nov.append([date(2026, 11, 12), "Kai Yip Estate", "KY-T0004 修", "KY-T0005 修"])
+    wb_att.save(att_xlsx)
+
+    # 3. Create two #Referral List roots matching the user's real NAS layout
+    root_new = tmp_path / "Housing KS20260025_KE & KWS" / "#Referral List"
+    root_old = tmp_path / "KE & KW(KS20230018)" / "#Referral List"
+
+    doc_ks0002 = root_new / "KS0002 - Kai Yip Estate (KY-2026-011)" / "TSC_Form 03_KY-2026-011.docx"
+    _make_synthetic_referral_docx(
+        doc_ks0002,
+        summary_rows=[("KY-T0004", "12/11/2026")],
+        photo_rows=[("KY-T0004", True, True, "12/11/2026", "12/11/2026")],
+    )
+    doc_3304 = root_old / "3304 - Kai Yip Estate (KY-2026-005)" / "Finished Report" / "TSC_Form 03.docx"
+    _make_synthetic_referral_docx(
+        doc_3304,
+        summary_rows=[("KY-T0005", "01/11/2026")],
+        photo_rows=[("KY-T0005", True, True, "01/11/2026", "01/11/2026")],
+    )
+    doc_ks0010 = root_new / "KS0010 - Kai Yip Estate (KY-2026-099)" / "TSC_Form 03.docx"
+    _make_synthetic_referral_docx(
+        doc_ks0010,
+        summary_rows=[("KY-T0010", "")],
+        photo_rows=[("KY-T0010", True, False, "", "")],
+    )
+    doc_ks0003 = root_new / "KS0003 - Kai Yip Estate (KY-2026-003)" / "TSC_Form 03.docx"
+    _make_synthetic_referral_docx(
+        doc_ks0003,
+        summary_rows=[("KY-T0003", "05/11/2026")],
+        photo_rows=[("KY-T0003", True, True, "05/11/2026", "05/11/2026")],
+    )
+
+    # 4. Photo folder marking KY-T0003 explicitly with KS0099 on 2026-12-10
+    photo_root = tmp_path / "photos"
+    (photo_root / "2026-12月" / "20261210" / "啟業邨" / "KY-T0003 修 KS0099").mkdir(parents=True)
+
+    app = create_app(data_dir=tmp_path / "app_data")
+    client = app.test_client()
+    r = client.post(
+        "/api/settings",
+        json={
+            "attendance_path": str(att_xlsx),
+            "referral_path": str(ref_xlsx),
+            "referral_case_roots": f"{root_new}\n{root_old}",
+            "photo_root": str(photo_root),
+        },
+    )
+    assert r.status_code == 200
+
+    # Inspect 2026-12-10 (first run: discovers via Word & persists to cache)
+    r = client.get("/api/inspect?date=2026-12-10")
+    assert r.status_code == 200
+    body = r.get_json()
+    rv = body["referral_verification"]
+    assert rv["word_roots_ok"] == 2
+    assert rv["ignored_via_excel"] == 1
+    assert rv["ignored_via_word"] == 3  # KS0002, 3304, KS0003 (photo_ks still overrides KS0003 category)
+    assert rv["newly_recorded"] == 3
+
+    trees = {t["tree_id"]: t for t in body["estates"][0]["trees"]}
+    assert trees["KY-T0004"]["category"] == "routine" and trees["KY-T0004"]["selected"] is True
+    assert trees["KY-T0005"]["category"] == "routine" and trees["KY-T0005"]["selected"] is True
+    assert trees["KY-T0001"]["category"] == "routine" and trees["KY-T0001"]["selected"] is True
+    assert trees["KY-T0010"]["category"] == "referral" and trees["KY-T0010"]["selected"] is False
+    assert trees["KY-T0003"]["category"] == "referral" and "KS0099" in trees["KY-T0003"]["reason"]
+
+    # Backfill safety: inspect 2026-11-12 (exact completion date of KS0002)
+    r_back = client.get("/api/inspect?date=2026-11-12")
+    assert r_back.status_code == 200
+    back_trees = {t["tree_id"]: t for t in r_back.get_json()["estates"][0]["trees"]}
+    # KY-T0004 was completed ON 2026-11-12 -> MUST stay Referral to prevent double-reporting!
+    assert back_trees["KY-T0004"]["category"] == "referral"
+    # KY-T0005 was completed earlier on 2026-11-01 -> safely ignored on 2026-11-12
+    assert back_trees["KY-T0005"]["category"] == "routine"
+
+    # Cache persistence: delete doc_ks0002 on disk -> 2026-12-10 still ignores KS0002 via cache!
+    doc_ks0002.unlink()
+    r_cached = client.get("/api/inspect?date=2026-12-10")
+    assert r_cached.status_code == 200
+    body2 = r_cached.get_json()
+    assert body2["referral_verification"]["ignored_via_cache"] >= 2
+    trees2 = {t["tree_id"]: t for t in body2["estates"][0]["trees"]}
+    assert trees2["KY-T0004"]["category"] == "routine"
+
+
+def test_completed_referrals_role_permissions_and_backup_restore_with_waitress(tmp_path: Path):
+    import http.client
+    import json
+    import threading
+    import waitress
+
+    secret = "ref-backup-portal-secret"
+    app = create_app(
+        data_dir=tmp_path / "rbac_data",
+        portal_secret=secret,
+        portal_internal_url="http://127.0.0.1:1",
+    )
+    store = app.extensions["completed_referral_store"]
+    store.record_many(
+        [
+            {
+                "key": "KS0002|KY-T0004",
+                "item_no": "KS0002",
+                "case_no": "KY-2026-011",
+                "estate": "Kai Yip Estate",
+                "tree_id": "KY-T0004",
+                "completion_date": "2026-11-12",
+                "doc_name": "TSC_Form 03_KY-2026-011.docx",
+            },
+            {
+                "key": "3304|LAO-T0105",
+                "item_no": "3304",
+                "case_no": "LAO-2026-020",
+                "estate": "Lai On Estate",
+                "tree_id": "LAO-T0105",
+                "completion_date": "2026-11-01",
+                "doc_name": "TSC_Form 03.docx",
+            },
+        ]
+    )
+
+    srv = waitress.create_server(
+        app,
+        host="127.0.0.1",
+        port=0,
+        threads=4,
+        clear_untrusted_proxy_headers=False,
+    )
+    port = srv.effective_port
+    t = threading.Thread(target=srv.run, daemon=True)
+    t.start()
+
+    def _req(method: str, path: str, *, role: str, user: str, body: dict | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        headers = {
+            "Host": f"127.0.0.1:{port}",
+            "X-Portal-Secret": secret,
+            "X-Portal-User": user,
+            "X-Portal-Role": role,
+            "X-Portal-Host": "192.168.1.53:80",
+            "X-Portal-Client-IP": "192.168.1.99",
+            "X-Forwarded-Host": "192.168.1.53:80",
+            "X-Requested-With": "fetch",
+        }
+        payload_bytes = None
+        if method in ("POST", "DELETE", "PUT", "PATCH"):
+            headers["Origin"] = "http://192.168.1.53"
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            payload_bytes = json.dumps(body).encode("utf-8")
+        conn.request(method, path, body=payload_bytes, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        status = resp.status
+        conn.close()
+        return status, raw
+
+    try:
+        # 1. Ordinary staff ('user') can VIEW the list, but CANNOT delete/clear/backup/export/import
+        st, raw = _req("GET", "/api/completed-referrals?q=KY-T0004", role="user", user="staff1")
+        assert st == 200
+        j = json.loads(raw)
+        assert j["total"] == 2
+        assert len(j["entries"]) == 1
+        assert j["backups"] == []
+
+        for m, p, b in [
+            ("DELETE", "/api/completed-referrals/KS0002%7CKY-T0004", None),
+            ("POST", "/api/completed-referrals/clear", {}),
+            ("GET", "/api/completed-referrals/export", None),
+            ("POST", "/api/completed-referrals/import", {"mode": "merge", "entries": {}}),
+            ("GET", "/api/completed-referrals/backups", None),
+            ("POST", "/api/completed-referrals/backups", {"reason": "manual"}),
+        ]:
+            st_u, _ = _req(m, p, role="user", user="staff1", body=b)
+            assert st_u == 403, f"Expected 403 for user on {m} {p}, got {st_u}"
+
+        # 2. Admin creates a manual backup and exports JSON
+        st, raw = _req("POST", "/api/completed-referrals/backups", role="admin", user="boss", body={"reason": "manual"})
+        assert st == 200
+        manual_bak = json.loads(raw)["backup"]["filename"]
+
+        st, exported_raw = _req("GET", "/api/completed-referrals/export", role="admin", user="boss")
+        assert st == 200
+        exported_json = json.loads(exported_raw)
+        assert exported_json["count"] == 2
+
+        # 3. Admin deletes one item -> auto-backup created, count drops to 1
+        st, raw = _req("DELETE", "/api/completed-referrals/KS0002%7CKY-T0004", role="admin", user="boss")
+        assert st == 200
+        del_res = json.loads(raw)
+        assert del_res["total"] == 1
+        assert del_res["auto_backup"].startswith("completed_referrals_auto_")
+
+        # 4. Admin clears all -> auto-backup created, count drops to 0
+        st, raw = _req("POST", "/api/completed-referrals/clear", role="admin", user="boss", body={})
+        assert st == 200
+        assert json.loads(raw)["total"] == 0
+
+        # 5. Admin restores from server backup -> both items recovered!
+        st, raw = _req(
+            "POST",
+            f"/api/completed-referrals/backups/{manual_bak}/restore",
+            role="admin",
+            user="boss",
+            body={"mode": "replace"},
+        )
+        assert st == 200
+        assert json.loads(raw)["total_count"] == 2
+
+        # 6. Admin clears again, then imports previously exported JSON -> recovered!
+        st, _ = _req("POST", "/api/completed-referrals/clear", role="admin", user="boss", body={})
+        assert st == 200
+        st, raw = _req(
+            "POST",
+            "/api/completed-referrals/import",
+            role="admin",
+            user="boss",
+            body={"mode": "merge", "data": exported_json},
+        )
+        assert st == 200
+        assert json.loads(raw)["total_count"] == 2
+
+        # 7. Path traversal rejected cleanly
+        st, _ = _req("GET", "/api/completed-referrals/backups/..%2Fsettings.json/download", role="admin", user="boss")
+        assert st == 404
+    finally:
+        srv.close()
+
+
 
 

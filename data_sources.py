@@ -180,6 +180,24 @@ class EstateInfo:
     pic: str = ""
 
 
+def normalize_item_no(val: Any) -> str:
+    """Normalize Referral Item No. (e.g. 3322.0 -> '3322', ' ks0002 ' -> 'KS0002')."""
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return ""
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        if val.is_integer():
+            return str(int(val))
+        return str(val).strip()
+    s = str(val).strip().upper()
+    if re.fullmatch(r"\d+\.0+", s):
+        s = s.split(".", 1)[0]
+    return s
+
+
 @dataclass
 class ReferralRecord:
     item_no: str
@@ -190,6 +208,9 @@ class ReferralRecord:
     recommendation: str = ""
     actual_inspection_date: str = ""
     approval_date: str = ""
+    actual_completion_date: str = ""
+    submitted_completion_report: str = ""
+    source_file: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -201,6 +222,9 @@ class ReferralRecord:
             "recommendation": self.recommendation,
             "actual_inspection_date": self.actual_inspection_date,
             "approval_date": self.approval_date,
+            "actual_completion_date": self.actual_completion_date,
+            "submitted_completion_report": self.submitted_completion_report,
+            "source_file": self.source_file,
         }
 
 
@@ -296,7 +320,7 @@ def load_referral_and_estates(
                 joined = " ".join(row_strs).lower()
                 if "tree no" in joined and ("case no" in joined or "estate" in joined):
                     for idx, val in enumerate(row_strs):
-                        vl = val.lower().replace("\n", " ")
+                        vl = re.sub(r"\s+", " ", val.lower().replace("\n", " ")).strip()
                         if "item" in vl:
                             header_idx["item"] = idx
                         elif "date of referral" in vl:
@@ -313,6 +337,10 @@ def load_referral_and_estates(
                             header_idx["actual_inspection_date"] = idx
                         elif "approval date" in vl:
                             header_idx["approval_date"] = idx
+                        elif "actual" in vl and "completion" in vl:
+                            header_idx["actual_completion_date"] = idx
+                        elif "submitted" in vl and "completion" in vl:
+                            header_idx["submitted_completion_report"] = idx
                 continue
 
             t_idx = header_idx.get("tree_no")
@@ -322,18 +350,24 @@ def load_referral_and_estates(
             if not raw_tree:
                 continue
 
-            def _cell_str(key: str) -> str:
+            def _cell_raw(key: str) -> Any:
                 i = header_idx.get(key)
-                if i is None or i >= len(row) or row[i] is None:
+                if i is None or i >= len(row):
+                    return None
+                return row[i]
+
+            def _cell_str(key: str) -> str:
+                v = _cell_raw(key)
+                if v is None:
                     return ""
-                return str(row[i]).strip()
+                return str(v).strip()
 
             def _cell_date(key: str) -> str:
-                i = header_idx.get(key)
-                if i is None or i >= len(row) or row[i] is None:
+                v = _cell_raw(key)
+                if v is None:
                     return ""
-                d = _parse_excel_date(row[i])
-                return d.strftime("%d/%m/%Y") if d else str(row[i]).strip()
+                d = _parse_excel_date(v)
+                return d.strftime("%d/%m/%Y") if d else str(v).strip()
 
             # A cell may contain one or multiple Tree IDs
             found_ids = TREE_ID_RE.findall(str(raw_tree))
@@ -342,10 +376,11 @@ def load_referral_and_estates(
                 if cleaned:
                     found_ids = [cleaned]
 
+            norm_item = normalize_item_no(_cell_raw("item"))
             for tid in found_ids:
                 tid_norm = normalize_tree_id(tid)
                 rec = ReferralRecord(
-                    item_no=_cell_str("item"),
+                    item_no=norm_item,
                     date_of_referral=_cell_date("date_of_referral"),
                     estate=_cell_str("estate"),
                     case_no=_cell_str("case_no"),
@@ -353,6 +388,9 @@ def load_referral_and_estates(
                     recommendation=_cell_str("recommendation"),
                     actual_inspection_date=_cell_date("actual_inspection_date"),
                     approval_date=_cell_str("approval_date"),
+                    actual_completion_date=_cell_date("actual_completion_date"),
+                    submitted_completion_report=_cell_str("submitted_completion_report"),
+                    source_file=xlsx_path.name,
                 )
                 referrals_by_tree.setdefault(tid_norm, []).append(rec)
 
@@ -895,7 +933,7 @@ def load_referrals_and_estates_multi(
 ) -> tuple[dict[str, list[ReferralRecord]], EstateRegistry]:
     """Merge Referral SummaryTables and estate maps from multiple files + built-in estates.csv."""
     merged_refs: dict[str, list[ReferralRecord]] = {}
-    seen_ref_keys: set[tuple[str, str, str, str]] = set()
+    seen_ref_map: dict[tuple[str, str, str, str], ReferralRecord] = {}
     merged_estates: list[EstateInfo] = []
     seen_prefixes: set[str] = set()
 
@@ -904,9 +942,15 @@ def load_referrals_and_estates_multi(
         for tid, recs in refs.items():
             for rec in recs:
                 rkey = (tid, rec.case_no, rec.item_no, rec.date_of_referral)
-                if rkey not in seen_ref_keys:
-                    seen_ref_keys.add(rkey)
+                existing = seen_ref_map.get(rkey)
+                if existing is None:
+                    seen_ref_map[rkey] = rec
                     merged_refs.setdefault(tid, []).append(rec)
+                else:
+                    if not existing.actual_completion_date and rec.actual_completion_date:
+                        existing.actual_completion_date = rec.actual_completion_date
+                    if not existing.submitted_completion_report and rec.submitted_completion_report:
+                        existing.submitted_completion_report = rec.submitted_completion_report
         for est in reg.items:
             pkey = est.prefix.upper()
             if pkey and pkey not in seen_prefixes:

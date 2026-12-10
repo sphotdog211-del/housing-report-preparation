@@ -23,7 +23,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, jsonify, render_template, request, send_file
+from flask import Flask, Response, jsonify, render_template, request, send_file
 
 from data_sources import (
     EstateRegistry,
@@ -47,11 +47,16 @@ from docx_builder import (
 )
 from pdf_plan import extract_location_plans, get_ocr_status
 from portal_sdk import PortalIntegration
+from referral_verifier import (
+    CompletedReferralStore,
+    ReferralCaseFolderIndex,
+    evaluate_tree_referrals,
+)
 
 APP_DIR = Path(__file__).resolve().parent
 APP_ID = "housing-report-preparation"
 APP_NAME = "Form 3 Routine Report"
-APP_VERSION = "v1.2"
+APP_VERSION = "v1.3"
 DEFAULT_PORT = 8768
 DEFAULT_TEMPLATE_PATH = APP_DIR / "templates_docx" / "TSC_Form_03_Blank_Template.docx"
 
@@ -104,6 +109,7 @@ def create_app(
         template_folder=str(APP_DIR / "templates"),
         static_folder=str(APP_DIR / "static"),
     )
+    app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024  # 20 MB
 
     store_dir = data_dir or _resolve_data_dir()
     store_dir.mkdir(parents=True, exist_ok=True)
@@ -112,6 +118,8 @@ def create_app(
     settings_file = store_dir / "settings.json"
     history_file = store_dir / "history.json"
     tpl_path = template_path or DEFAULT_TEMPLATE_PATH
+    completed_store = CompletedReferralStore(store_dir)
+    app.extensions["completed_referral_store"] = completed_store
 
     state_lock = threading.Lock()
     job_queue: queue.Queue[str] = queue.Queue()
@@ -132,6 +140,7 @@ def create_app(
 
     default_settings = {
         "referral_path": "",
+        "referral_case_roots": "",
         "attendance_path": "",
         "tram_root": "",
         "photo_root": "",
@@ -437,6 +446,8 @@ def create_app(
 
         tram_roots = split_paths(cfg["tram_root"])
         tram_ok_list = [p for p in tram_roots if Path(p).is_dir()]
+        ref_case_roots = split_paths(cfg["referral_case_roots"])
+        ref_case_ok_list = [p for p in ref_case_roots if Path(p).is_dir()]
 
         return jsonify(
             {
@@ -447,6 +458,9 @@ def create_app(
                 "sources": {
                     "referral": _file_meta(ref_files[0]) if ref_files else _file_meta(None),
                     "referrals": [_file_meta(f) for f in ref_files],
+                    "referral_case_roots_total": len(ref_case_roots),
+                    "referral_case_roots_ok": len(ref_case_ok_list),
+                    "completed_referrals_count": completed_store.count(),
                     "attendance": _file_meta(att_file),
                     "tram_root_ok": len(tram_ok_list) > 0,
                     "tram_roots_total": len(tram_roots),
@@ -470,6 +484,7 @@ def create_app(
 
     @app.get("/api/inspect")
     def api_inspect():
+        user, _role = _current_user()
         date_str = (request.args.get("date") or "").strip()
         if not date_str:
             return jsonify({"error": "請選擇工作日期（YYYY-MM-DD）"}), 400
@@ -485,12 +500,21 @@ def create_app(
             return jsonify({"error": "尚未設定或找不到每日工作 Excel（ALL attendance GA.xlsx）"}), 400
 
         referrals_by_tree, registry = load_referrals_and_estates_multi(ref_files)
+        ref_folder_index = ReferralCaseFolderIndex(cfg["referral_case_roots"])
 
         attendance = load_attendance_for_date(att_file, target_date)
         tram_roots_raw = cfg["tram_root"]
         photo_root = Path(cfg["photo_root"]) if cfg["photo_root"] else None
         output_dir = Path(cfg["output_dir"]) if cfg["output_dir"] else None
         history = load_history()
+
+        verify_stats = {
+            "word_roots_ok": len(ref_folder_index.valid_roots),
+            "ignored_via_excel": 0,
+            "ignored_via_cache": 0,
+            "ignored_via_word": 0,
+            "newly_recorded": 0,
+        }
 
         estates_out: list[dict[str, Any]] = []
         for raw_estate, items in attendance.items():
@@ -530,28 +554,58 @@ def create_app(
                 )
                 photo_ks = photo_check.photo_ks_refs.get(tid, "") or photo_check.photo_ks_refs.get(tid.replace("/", ""), "")
                 tram_info = lookup_tram_tree(tram_trees, tid) if tid else None
+                ignored_refs: list[dict[str, Any]] = []
 
                 if not it.is_pure_pruning:
                     category = "non_routine"
                     reason = it.non_routine_reason
                     default_selected = False
-                elif ref_matches or photo_ks:
-                    category = "referral"
-                    parts = []
-                    if ref_matches:
-                        latest_ref = ref_matches[-1]
-                        parts.append(
-                            f"Referral: {latest_ref.case_no or latest_ref.item_no} ({latest_ref.date_of_referral})"
-                        )
-                    if photo_ks:
-                        parts.append(f"相片資料夾標記 {photo_ks}")
-                    reason = "；".join(parts)
-                    default_selected = False
                 else:
-                    category = "routine"
-                    reason = "Routine 修剪"
-                    default_selected = True
-                    routine_count += 1
+                    eval_res = evaluate_tree_referrals(
+                        tree_id=tid,
+                        ref_matches=ref_matches,
+                        target_date=target_date,
+                        folder_index=ref_folder_index,
+                        store=completed_store,
+                        detected_by=user,
+                    )
+                    ignored_refs = eval_res.ignored_referrals
+                    verify_stats["newly_recorded"] += eval_res.newly_recorded_count
+                    for ig in ignored_refs:
+                        src = ig.get("source", "")
+                        if src in ("excel", "excel_na", "excel_submitted"):
+                            verify_stats["ignored_via_excel"] += 1
+                        elif src == "cache":
+                            verify_stats["ignored_via_cache"] += 1
+                        elif src == "word_after_photo":
+                            verify_stats["ignored_via_word"] += 1
+
+                    if eval_res.active_referrals or photo_ks:
+                        category = "referral"
+                        parts = []
+                        if eval_res.active_referrals:
+                            latest_ref = eval_res.active_referrals[-1]
+                            ref_tag = latest_ref.case_no or latest_ref.item_no
+                            if latest_ref.item_no and latest_ref.case_no:
+                                ref_tag = f"{latest_ref.item_no} / {latest_ref.case_no}"
+                            parts.append(f"Referral: {ref_tag} ({latest_ref.date_of_referral})")
+                        if photo_ks:
+                            parts.append(f"相片資料夾標記 {photo_ks}")
+                        if eval_res.uncertain_notes:
+                            parts.extend(eval_res.uncertain_notes)
+                        reason = "；".join(parts)
+                        default_selected = False
+                    else:
+                        category = "routine"
+                        if ignored_refs:
+                            ig_summary = "、".join(
+                                f"{ig['label']}（{ig['reason']}）" for ig in ignored_refs
+                            )
+                            reason = f"Routine 修剪（已自動忽略已完工 Referral：{ig_summary}）"
+                        else:
+                            reason = "Routine 修剪"
+                        default_selected = True
+                        routine_count += 1
 
                 classified_trees.append(
                     {
@@ -568,6 +622,7 @@ def create_app(
                         "height": tram_info["height"] if tram_info else "",
                         "crown_spread": tram_info["crown_spread"] if tram_info else "",
                         "referrals": [r.to_dict() for r in ref_matches],
+                        "ignored_referrals": ignored_refs,
                     }
                 )
 
@@ -609,9 +664,210 @@ def create_app(
                 "referral_file": _file_meta(ref_files[0]) if ref_files else _file_meta(None),
                 "referral_files": [_file_meta(f) for f in ref_files],
                 "attendance_file": _file_meta(att_file),
+                "referral_verification": {
+                    **verify_stats,
+                    "total_cached_count": completed_store.count(),
+                },
                 "estates": estates_out,
             }
         )
+
+    # ── Completed Referral Registry (View: all staff; Manage/Backup/Restore: admin) ──
+
+    @app.get("/api/completed-referrals")
+    def api_list_completed_referrals():
+        _user, role = _current_user()
+        q = (request.args.get("q") or "").strip()
+        entries = completed_store.list_entries(query=q)
+        backups = completed_store.list_backups() if role == "admin" else []
+        return jsonify(
+            {
+                "role": role,
+                "total": completed_store.count(),
+                "filtered_count": len(entries),
+                "entries": entries,
+                "backups": backups,
+            }
+        )
+
+    @app.delete("/api/completed-referrals/<path:entry_key>")
+    def api_delete_completed_referral(entry_key: str):
+        user, role, client_ip = portal.current_identity()
+        user = user or ("local" if not portal.secret_loader.get() else "anonymous")
+        if role != "admin":
+            return jsonify({"error": "只有管理員可以刪除已完工 Referral 紀錄"}), 403
+        deleted, backup_name = completed_store.delete_entry(entry_key, actor=user)
+        if not deleted:
+            return jsonify({"error": f"找不到紀錄：{entry_key}"}), 404
+        portal.report_audit(
+            username=user,
+            client_ip=client_ip,
+            action="completed_referral_delete",
+            source_name=entry_key,
+            status="info",
+            elapsed_s=0.0,
+            summary=f"刪除已完工 Referral 紀錄 {entry_key}（已自動備份：{backup_name}）",
+        )
+        return jsonify(
+            {
+                "ok": True,
+                "deleted_key": entry_key.upper(),
+                "auto_backup": backup_name,
+                "total": completed_store.count(),
+            }
+        )
+
+    @app.post("/api/completed-referrals/clear")
+    def api_clear_completed_referrals():
+        user, role, client_ip = portal.current_identity()
+        user = user or ("local" if not portal.secret_loader.get() else "anonymous")
+        if role != "admin":
+            return jsonify({"error": "只有管理員可以清空已完工 Referral 名單"}), 403
+        removed, backup_name = completed_store.clear_all(actor=user)
+        if removed > 0:
+            portal.report_audit(
+                username=user,
+                client_ip=client_ip,
+                action="completed_referral_clear",
+                source_name=f"{removed} entries",
+                status="info",
+                elapsed_s=0.0,
+                summary=f"清空 {removed} 筆已完工 Referral 名單（已自動備份：{backup_name}）",
+            )
+        return jsonify(
+            {
+                "ok": True,
+                "removed": removed,
+                "auto_backup": backup_name,
+                "total": completed_store.count(),
+            }
+        )
+
+    @app.get("/api/completed-referrals/export")
+    def api_export_completed_referrals():
+        user, role = _current_user()
+        if role != "admin":
+            return jsonify({"error": "只有管理員可以下載名單備份"}), 403
+        payload = completed_store.export_payload(actor=user)
+        body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        fname = f"completed_referrals_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        return Response(
+            body,
+            mimetype="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
+    @app.post("/api/completed-referrals/import")
+    def api_import_completed_referrals():
+        user, role, client_ip = portal.current_identity()
+        user = user or ("local" if not portal.secret_loader.get() else "anonymous")
+        if role != "admin":
+            return jsonify({"error": "只有管理員可以匯入還原名單備份"}), 403
+
+        mode = "merge"
+        source_label = "json_upload"
+        backup_payload: Any = None
+
+        if request.files and "file" in request.files:
+            up = request.files["file"]
+            mode = (request.form.get("mode") or "merge").strip().lower()
+            source_label = Path(up.filename or "backup.json").name
+            if not source_label.lower().endswith(".json"):
+                return jsonify({"error": "請上傳 .json 格式的備份檔"}), 400
+            raw_bytes = up.read()
+            try:
+                backup_payload = json.loads(raw_bytes.decode("utf-8-sig"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return jsonify({"error": f"備份檔不是有效的 JSON：{exc}"}), 400
+        else:
+            body = request.get_json(silent=True)
+            if not isinstance(body, dict):
+                return jsonify({"error": "請提供有效的備份 JSON 內容"}), 400
+            mode = str(body.get("mode") or "merge").strip().lower()
+            backup_payload = body.get("data") if isinstance(body.get("data"), dict) else body
+
+        try:
+            result = completed_store.restore_from_payload(
+                backup_payload,
+                mode=mode,
+                actor=user,
+                source_label=source_label,
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        portal.report_audit(
+            username=user,
+            client_ip=client_ip,
+            action="completed_referral_import",
+            source_name=source_label,
+            status="success",
+            elapsed_s=0.0,
+            summary=f"匯入還原名單（模式：{mode}・讀入 {result['incoming_count']} 筆・現有 {result['total_count']} 筆）",
+        )
+        return jsonify({"ok": True, **result})
+
+    @app.get("/api/completed-referrals/backups")
+    def api_list_completed_referral_backups():
+        _user, role = _current_user()
+        if role != "admin":
+            return jsonify({"error": "只有管理員可以檢視伺服器備份清單"}), 403
+        return jsonify({"backups": completed_store.list_backups()})
+
+    @app.post("/api/completed-referrals/backups")
+    def api_create_completed_referral_backup():
+        user, role, client_ip = portal.current_identity()
+        user = user or ("local" if not portal.secret_loader.get() else "anonymous")
+        if role != "admin":
+            return jsonify({"error": "只有管理員可以建立伺服器備份"}), 403
+        payload = request.get_json(silent=True) or {}
+        reason = str(payload.get("reason") or "manual").strip() or "manual"
+        meta = completed_store.create_backup(reason=reason, actor=user)
+        portal.report_audit(
+            username=user,
+            client_ip=client_ip,
+            action="completed_referral_backup",
+            source_name=meta["filename"],
+            status="success",
+            elapsed_s=0.0,
+            summary=f"建立已完工 Referral 名單備份：{meta['filename']}（{meta['count']} 筆）",
+        )
+        return jsonify({"ok": True, "backup": meta, "backups": completed_store.list_backups()})
+
+    @app.get("/api/completed-referrals/backups/<path:filename>/download")
+    def api_download_completed_referral_backup(filename: str):
+        _user, role = _current_user()
+        if role != "admin":
+            return jsonify({"error": "只有管理員可以下載伺服器備份"}), 403
+        bpath = completed_store.get_backup_path(filename)
+        if not bpath:
+            return jsonify({"error": "找不到指定的備份檔"}), 404
+        return send_file(bpath, as_attachment=True, download_name=bpath.name)
+
+    @app.post("/api/completed-referrals/backups/<path:filename>/restore")
+    def api_restore_completed_referral_backup(filename: str):
+        user, role, client_ip = portal.current_identity()
+        user = user or ("local" if not portal.secret_loader.get() else "anonymous")
+        if role != "admin":
+            return jsonify({"error": "只有管理員可以還原名單備份"}), 403
+        payload = request.get_json(silent=True) or {}
+        mode = str(payload.get("mode") or "merge").strip().lower()
+        try:
+            result = completed_store.restore_from_backup_file(filename, mode=mode, actor=user)
+        except FileNotFoundError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        portal.report_audit(
+            username=user,
+            client_ip=client_ip,
+            action="completed_referral_restore",
+            source_name=filename,
+            status="success",
+            elapsed_s=0.0,
+            summary=f"從伺服器備份還原名單：{filename}（模式：{mode}・現有 {result['total_count']} 筆）",
+        )
+        return jsonify({"ok": True, **result})
 
     @app.post("/api/generate")
     def api_generate():

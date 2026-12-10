@@ -1,5 +1,6 @@
 (() => {
   let currentInspect = null;
+  let currentRole = "user";
 
   const $ = (id) => document.getElementById(id);
 
@@ -11,15 +12,32 @@
       .replace(/"/g, "&quot;");
   }
 
+  function apiErrorMsg(res, data, fallback) {
+    const errCode = (data && data.error_code) || (res.headers.get("X-Portal-Error-Code") || "").trim();
+    let msg = (data && data.error) || fallback || "操作失敗";
+    if (errCode && !msg.includes(errCode)) msg += `（錯誤編號：${errCode}）`;
+    return msg;
+  }
+
+  function updateCompletedRefCount(count) {
+    if ($("completedRefCount") && typeof count === "number") {
+      $("completedRefCount").textContent = String(count);
+    }
+  }
+
   async function loadStatus() {
-    const res = await fetch("./api/status");
+    const res = await fetch("./api/status", { headers: { "X-Requested-With": "fetch" } });
     const data = await res.json();
+    currentRole = data.role || "user";
 
     // Populate settings inputs if present
     const cfg = data.settings || {};
     if ($("cfgAttendance")) {
       $("cfgAttendance").value = cfg.attendance_path || "";
       $("cfgReferral").value = cfg.referral_path || "";
+      if ($("cfgReferralCaseRoots")) {
+        $("cfgReferralCaseRoots").value = cfg.referral_case_roots || "";
+      }
       $("cfgTram").value = cfg.tram_root || "";
       $("cfgPhoto").value = cfg.photo_root || "";
       $("cfgOutput").value = cfg.output_dir || "";
@@ -27,6 +45,7 @@
 
     // Render source pills
     const src = data.sources || {};
+    updateCompletedRefCount(src.completed_referrals_count || 0);
     const pills = [];
     pills.push(
       src.attendance?.found
@@ -38,6 +57,15 @@
       refs.length > 0
         ? `<span class="pill ok">Referral 表（${refs.length} 份）：${esc(refs.map((r) => r.name).join("、"))}</span>`
         : `<span class="pill warn">Referral 表：未設定</span>`
+    );
+    const refCaseTotal = src.referral_case_roots_total || 0;
+    const refCaseOk = src.referral_case_roots_ok || 0;
+    pills.push(
+      refCaseTotal === 0
+        ? `<span class="pill">Referral Word 資料夾：未設定（僅比對 Excel）</span>`
+        : refCaseOk > 0
+          ? `<span class="pill ok">Referral Word 資料夾：已連接 ${refCaseOk}/${refCaseTotal} 個</span>`
+          : `<span class="pill warn">Referral Word 資料夾：找不到設定路徑</span>`
     );
     const tramTotal = src.tram_roots_total || 0;
     const tramOk = src.tram_roots_ok || 0;
@@ -147,6 +175,10 @@
           t.category === "routine" ? `<span class="badge badge-routine">Routine</span>` :
           t.category === "referral" ? `<span class="badge badge-referral">Referral</span>` :
           `<span class="badge badge-nonroutine">非 Routine</span>`;
+        const ignoredBadge =
+          t.category === "routine" && t.ignored_referrals && t.ignored_referrals.length
+            ? ` <span class="badge badge-ignored" title="已透過完工紀錄或 Word After 相片排除舊 Referral">已略過舊 Ref</span>`
+            : "";
         const tramWarn = t.tree_id && !t.in_tram ? ` <span class="badge badge-edited">TRAM 查無此樹</span>` : "";
         const disabledAttr = !t.tree_id ? "disabled" : "";
 
@@ -154,7 +186,7 @@
           <tr class="${rowCls}">
             <td><input type="checkbox" class="tree-chk" data-eidx="${eIdx}" data-tidx="${tIdx}" ${t.selected ? "checked" : ""} ${disabledAttr} /></td>
             <td><strong>${esc(t.tree_id || "—")}</strong>${tramWarn}</td>
-            <td>${catBadge}</td>
+            <td>${catBadge}${ignoredBadge}</td>
             <td class="species-cell">${esc(t.species)}</td>
             <td>${esc(t.dbh)}</td>
             <td>${esc(t.height)}</td>
@@ -190,7 +222,7 @@
               <tr>
                 <th style="width:36px;">選取</th>
                 <th style="width:130px;">Tree ID</th>
-                <th style="width:95px;">分類</th>
+                <th style="width:125px;">分類</th>
                 <th>Tree Species</th>
                 <th style="width:75px;">DBH(mm)</th>
                 <th style="width:70px;">Height(m)</th>
@@ -208,20 +240,39 @@
     const d = $("workDate").value;
     if (!d) return;
     $("inspectAlert").classList.add("hidden");
-    $("estatesContainer").innerHTML = `<div class="card">正在讀取 ${esc(d)} 的工作表、Referral 表與 TRAM 資料…</div>`;
-    const res = await fetch(`./api/inspect?date=${encodeURIComponent(d)}`);
+    if ($("inspectVerifyNote")) $("inspectVerifyNote").classList.add("hidden");
+    $("estatesContainer").innerHTML = `<div class="card">正在讀取 ${esc(d)} 的工作表、Referral 表、Word 完工相片與 TRAM 資料…</div>`;
+    const res = await fetch(`./api/inspect?date=${encodeURIComponent(d)}`, {
+      headers: { "X-Requested-With": "fetch" },
+    });
     const data = await res.json();
     if (!res.ok) {
-      $("inspectAlert").textContent = data.error || "讀取失敗";
+      $("inspectAlert").textContent = apiErrorMsg(res, data, "讀取失敗");
       $("inspectAlert").classList.remove("hidden");
       $("estatesContainer").innerHTML = "";
       return;
+    }
+    const rv = data.referral_verification || {};
+    if (typeof rv.total_cached_count === "number") {
+      updateCompletedRefCount(rv.total_cached_count);
+    }
+    const totalIgnored = (rv.ignored_via_excel || 0) + (rv.ignored_via_cache || 0) + (rv.ignored_via_word || 0);
+    if ($("inspectVerifyNote") && (totalIgnored > 0 || (rv.newly_recorded || 0) > 0)) {
+      const parts = [];
+      if (rv.ignored_via_excel > 0) parts.push(`Excel 已標記完工 ${rv.ignored_via_excel} 筆`);
+      if (rv.ignored_via_cache > 0) parts.push(`已完工名單自動略過 ${rv.ignored_via_cache} 筆`);
+      if (rv.ignored_via_word > 0) parts.push(`即時掃描 Word After 相片略過 ${rv.ignored_via_word} 筆`);
+      if (rv.newly_recorded > 0) parts.push(`本次新寫入忽略名單 ${rv.newly_recorded} 筆`);
+      $("inspectVerifyNote").textContent = `Referral 完工交叉核對結果：${parts.join(" ｜ ")}`;
+      $("inspectVerifyNote").classList.remove("hidden");
     }
     renderEstates(data);
   }
 
   async function pollJob(jobId) {
-    const res = await fetch(`./api/jobs/${encodeURIComponent(jobId)}`);
+    const res = await fetch(`./api/jobs/${encodeURIComponent(jobId)}`, {
+      headers: { "X-Requested-With": "fetch" },
+    });
     const job = await res.json();
     const panel = $("jobPanel");
     panel.classList.remove("hidden");
@@ -330,10 +381,263 @@
     pollJob(data.job_id);
   }
 
+  // ── Completed Referral List Viewer & Admin Backup/Restore ───────────────────
+
+  function showCompletedRefMsg(text, isErr = false) {
+    const el = $("completedRefMsg");
+    if (!el) return;
+    if (!text) {
+      el.classList.add("hidden");
+      return;
+    }
+    el.textContent = text;
+    el.classList.toggle("err", Boolean(isErr));
+    el.classList.remove("hidden");
+  }
+
+  function renderCompletedReferrals(data) {
+    const entries = data.entries || [];
+    const role = data.role || currentRole;
+    const isAdmin = role === "admin";
+    updateCompletedRefCount(data.total || 0);
+
+    if ($("completedRefStats")) {
+      const q = ($("completedRefSearch")?.value || "").trim();
+      $("completedRefStats").textContent = q
+        ? `符合條件 ${entries.length} / 總計 ${data.total || 0} 筆`
+        : `共 ${data.total || 0} 筆已完工紀錄`;
+    }
+
+    const tbody = $("completedRefsTbody");
+    if (tbody) {
+      if (!entries.length) {
+        tbody.innerHTML = `<tr><td colspan="${isAdmin ? 8 : 7}" class="hint">尚無符合條件的紀錄</td></tr>`;
+      } else {
+        tbody.innerHTML = entries
+          .map((e) => {
+            const compDisp = e.completion_date || (e.doc_mtime_date ? `檔案:${e.doc_mtime_date}` : "未填");
+            const actionTd = isAdmin
+              ? `<td><button class="btn btn-outline btn-sm btn-del-ref" data-key="${esc(e.key)}">刪除</button></td>`
+              : "";
+            return `
+              <tr>
+                <td><strong>${esc(e.item_no || "—")}</strong></td>
+                <td>${esc(e.case_no || "—")}</td>
+                <td><strong>${esc(e.tree_id)}</strong></td>
+                <td>${esc(e.estate || "—")}</td>
+                <td>${esc(compDisp)}</td>
+                <td title="${esc(e.doc_path || "")}">${esc(e.doc_name || "—")}</td>
+                <td>${esc(e.detected_at || "")}</td>
+                ${actionTd}
+              </tr>`;
+          })
+          .join("");
+      }
+    }
+
+    const backupsTbody = $("completedRefBackupsTbody");
+    if (isAdmin && backupsTbody) {
+      const backups = data.backups || [];
+      if (!backups.length) {
+        backupsTbody.innerHTML = `<tr><td colspan="6" class="hint">尚無伺服器備份快照</td></tr>`;
+      } else {
+        backupsTbody.innerHTML = backups
+          .map((b) => {
+            const kindBadge =
+              b.kind === "manual"
+                ? `<span class="badge badge-manual">手動</span>`
+                : `<span class="badge badge-auto">自動</span>`;
+            const dlHref = `./api/completed-referrals/backups/${encodeURIComponent(b.filename)}/download`;
+            return `
+              <tr>
+                <td><code>${esc(b.filename)}</code></td>
+                <td>${kindBadge}</td>
+                <td>${esc(b.count)} 筆</td>
+                <td>${esc(b.created_at)}</td>
+                <td>${esc(b.actor || "—")}</td>
+                <td>
+                  <div class="inline-actions">
+                    <button class="btn btn-outline btn-sm btn-restore-bak" data-file="${esc(b.filename)}" data-mode="merge">合併還原</button>
+                    <button class="btn btn-outline btn-sm btn-restore-bak" data-file="${esc(b.filename)}" data-mode="replace">覆蓋還原</button>
+                    <a class="btn btn-outline btn-sm" href="${dlHref}">下載</a>
+                  </div>
+                </td>
+              </tr>`;
+          })
+          .join("");
+      }
+    }
+  }
+
+  async function loadCompletedReferrals(clearMsg = false) {
+    if (clearMsg) showCompletedRefMsg("");
+    const q = ($("completedRefSearch")?.value || "").trim();
+    const url = q
+      ? `./api/completed-referrals?q=${encodeURIComponent(q)}`
+      : "./api/completed-referrals";
+    const res = await fetch(url, { headers: { "X-Requested-With": "fetch" } });
+    const data = await res.json();
+    if (!res.ok) {
+      showCompletedRefMsg(apiErrorMsg(res, data, "讀取已完工 Referral 名單失敗"), true);
+      return;
+    }
+    renderCompletedReferrals(data);
+  }
+
   // Event bindings
   if ($("btnToggleSettings")) {
     $("btnToggleSettings").addEventListener("click", () => {
       $("settingsPanel").classList.toggle("hidden");
+    });
+  }
+  if ($("btnToggleCompletedRefs")) {
+    $("btnToggleCompletedRefs").addEventListener("click", () => {
+      const panel = $("completedRefsPanel");
+      const opening = panel.classList.contains("hidden");
+      panel.classList.toggle("hidden");
+      if (opening) {
+        loadCompletedReferrals(true);
+      }
+    });
+  }
+  if ($("btnCloseCompletedRefs")) {
+    $("btnCloseCompletedRefs").addEventListener("click", () => {
+      $("completedRefsPanel").classList.add("hidden");
+    });
+  }
+  if ($("btnRefreshCompletedRefs")) {
+    $("btnRefreshCompletedRefs").addEventListener("click", () => loadCompletedReferrals(true));
+  }
+  if ($("completedRefSearch")) {
+    let searchTimer = null;
+    $("completedRefSearch").addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => loadCompletedReferrals(false), 200);
+    });
+  }
+  if ($("btnCreateRefBackup")) {
+    $("btnCreateRefBackup").addEventListener("click", async () => {
+      const res = await fetch("./api/completed-referrals/backups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+        body: JSON.stringify({ reason: "manual" }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showCompletedRefMsg(apiErrorMsg(res, data, "建立備份失敗"), true);
+        return;
+      }
+      showCompletedRefMsg(`已建立伺服器備份：${data.backup.filename}（共 ${data.backup.count} 筆）`);
+      await loadCompletedReferrals(false);
+    });
+  }
+  if ($("btnToggleRefImport")) {
+    $("btnToggleRefImport").addEventListener("click", () => {
+      $("refImportBox").classList.toggle("hidden");
+    });
+  }
+  if ($("btnDoRefImport")) {
+    $("btnDoRefImport").addEventListener("click", async () => {
+      const fileInput = $("refImportFile");
+      if (!fileInput || !fileInput.files || !fileInput.files.length) {
+        showCompletedRefMsg("請先選擇要還原的 .json 備份檔。", true);
+        return;
+      }
+      const mode = $("refImportMode")?.value || "merge";
+      if (mode === "replace" && !confirm("確定要以這份備份「完全覆蓋」現有名單嗎？（系統會先自動備份目前名單）")) {
+        return;
+      }
+      const fd = new FormData();
+      fd.append("file", fileInput.files[0]);
+      fd.append("mode", mode);
+      const res = await fetch("./api/completed-referrals/import", {
+        method: "POST",
+        headers: { "X-Requested-With": "fetch" },
+        body: fd,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showCompletedRefMsg(apiErrorMsg(res, data, "匯入還原失敗"), true);
+        return;
+      }
+      fileInput.value = "";
+      $("refImportBox").classList.add("hidden");
+      showCompletedRefMsg(
+        `還原完成（模式：${mode === "replace" ? "覆蓋" : "合併"}，讀入 ${data.incoming_count} 筆，現有 ${data.total_count} 筆）` +
+          (data.pre_restore_backup ? `；還原前已自動備份：${data.pre_restore_backup}` : "")
+      );
+      await loadCompletedReferrals(false);
+    });
+  }
+  if ($("btnClearCompletedRefs")) {
+    $("btnClearCompletedRefs").addEventListener("click", async () => {
+      if (!confirm("確定要清空所有已完工 Referral 名單嗎？（系統會先在伺服器自動建立備份，隨時可還原）")) {
+        return;
+      }
+      const res = await fetch("./api/completed-referrals/clear", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showCompletedRefMsg(apiErrorMsg(res, data, "清空失敗"), true);
+        return;
+      }
+      showCompletedRefMsg(
+        data.removed > 0
+          ? `已清空 ${data.removed} 筆紀錄（清空前已自動備份：${data.auto_backup}，可於下方一鍵還原）`
+          : "名單目前已經是空的。"
+      );
+      await loadCompletedReferrals(false);
+    });
+  }
+  if ($("completedRefsTbody")) {
+    $("completedRefsTbody").addEventListener("click", async (ev) => {
+      const btn = ev.target.closest(".btn-del-ref");
+      if (!btn) return;
+      const key = btn.dataset.key;
+      if (!key || !confirm(`確定要刪除紀錄 ${key} 嗎？（刪除前會自動建立備份；刪除後下次讀取會重新掃描 Word）`)) {
+        return;
+      }
+      const res = await fetch(`./api/completed-referrals/${encodeURIComponent(key)}`, {
+        method: "DELETE",
+        headers: { "X-Requested-With": "fetch" },
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showCompletedRefMsg(apiErrorMsg(res, data, "刪除失敗"), true);
+        return;
+      }
+      showCompletedRefMsg(`已刪除 ${key}（已自動備份：${data.auto_backup}）`);
+      await loadCompletedReferrals(false);
+    });
+  }
+  if ($("completedRefBackupsTbody")) {
+    $("completedRefBackupsTbody").addEventListener("click", async (ev) => {
+      const btn = ev.target.closest(".btn-restore-bak");
+      if (!btn) return;
+      const fname = btn.dataset.file;
+      const mode = btn.dataset.mode || "merge";
+      const label = mode === "replace" ? "完全覆蓋還原" : "合併還原";
+      if (!fname || !confirm(`確定要從備份「${fname}」執行${label}嗎？（系統會先自動備份目前名單）`)) {
+        return;
+      }
+      const res = await fetch(`./api/completed-referrals/backups/${encodeURIComponent(fname)}/restore`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+        body: JSON.stringify({ mode }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showCompletedRefMsg(apiErrorMsg(res, data, "還原失敗"), true);
+        return;
+      }
+      showCompletedRefMsg(
+        `已從 ${fname} 完成${label}（現有 ${data.total_count} 筆）` +
+          (data.pre_restore_backup ? `；還原前已自動備份：${data.pre_restore_backup}` : "")
+      );
+      await loadCompletedReferrals(false);
     });
   }
   if ($("btnSaveSettings")) {
@@ -345,6 +649,7 @@
         body: JSON.stringify({
           attendance_path: $("cfgAttendance").value,
           referral_path: $("cfgReferral").value,
+          referral_case_roots: $("cfgReferralCaseRoots") ? $("cfgReferralCaseRoots").value : "",
           tram_root: $("cfgTram").value,
           photo_root: $("cfgPhoto").value,
           output_dir: $("cfgOutput").value,
@@ -355,10 +660,7 @@
         $("settingsMsg").textContent = "已儲存！";
         await loadStatus();
       } else {
-        const errCode = data.error_code || (res.headers.get("X-Portal-Error-Code") || "").trim();
-        let msg = data.error || "儲存失敗";
-        if (errCode && !msg.includes(errCode)) msg += `（錯誤編號：${errCode}）`;
-        $("settingsMsg").textContent = msg;
+        $("settingsMsg").textContent = apiErrorMsg(res, data, "儲存失敗");
       }
     });
   }

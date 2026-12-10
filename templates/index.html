@@ -14,6 +14,9 @@
     </div>
     <div class="topbar-right">
       <span class="user-pill">使用者：<strong>{{ username }}</strong>（{{ role }}）</span>
+      <button id="btnToggleCompletedRefs" class="btn btn-outline">
+        已完工 Referral 名單 (<span id="completedRefCount">0</span>)
+      </button>
       {% if role == 'admin' %}
       <button id="btnToggleSettings" class="btn btn-outline">內網路徑設定</button>
       {% endif %}
@@ -35,6 +38,10 @@
           <textarea id="cfgReferral" rows="2" placeholder="每行一個路徑，例如：&#10;\\diskstation\Tree\Referral_2026&#10;\\diskstation\Tree\Referral_2025"></textarea>
         </label>
         <label>
+          <span>Referral 個案資料夾根目錄（#Referral List，可填多行，檢查 Word 的 After 相片）</span>
+          <textarea id="cfgReferralCaseRoots" rows="2" placeholder="每行一個路徑，例如：&#10;\\diskstation\GAIA\Housing KS20260025_KE &amp; KWS\#Referral List&#10;\\diskstation\GAIA\KE &amp; KW(KS20230018)\#Referral List"></textarea>
+        </label>
+        <label>
           <span>TRAM 根目錄（可填多行，上方優先，缺樹自動往下方年份補齊）</span>
           <textarea id="cfgTram" rows="2" placeholder="每行一個路徑（上方優先），例如：&#10;\\diskstation\Tree\TRAM_2024&#10;\\diskstation\Tree\TRAM_2023"></textarea>
         </label>
@@ -42,7 +49,7 @@
           <span>樹木相片根目錄（選用，用於交叉核對與完成標記檢查）</span>
           <input type="text" id="cfgPhoto" placeholder="例如：\\diskstation\Photo\Tree Maintenance\GA" />
         </label>
-        <label class="full-width">
+        <label>
           <span>Form 3 Word 輸出資料夾（單一資料夾模式：自動檢測已編輯／已貼相片並強制保護不覆蓋）</span>
           <input type="text" id="cfgOutput" placeholder="例如：\\diskstation\Tree\Form 3-Routine Completion Report" />
         </label>
@@ -51,6 +58,101 @@
         <button id="btnSaveSettings" class="btn btn-primary">儲存設定並重新檢查</button>
         <span id="settingsMsg" class="status-text"></span>
       </div>
+    </section>
+
+    <!-- Completed Referral Ignore List Panel (View: all staff; Manage/Backup/Restore: admin only) -->
+    <section id="completedRefsPanel" class="card hidden">
+      <div class="panel-header">
+        <div>
+          <h2>已完工 Referral 忽略名單</h2>
+          <p class="hint" style="margin-bottom:0;">
+            當 Referral SummaryTable 尚未更新，但系統在 <code>#Referral List</code> 的 Word 檔偵測到該樹已有 <strong>After 完工相片</strong>時，會自動記錄到此名單；日後遇到較晚的工作日期會自動略過這份舊 Referral（補做完工日當天的報告時仍會保留為 Referral，避免重複出報）。
+          </p>
+        </div>
+        <button id="btnCloseCompletedRefs" class="btn btn-outline btn-sm">收合</button>
+      </div>
+
+      {% if role != 'admin' %}
+      <div class="info-banner">目前為普通員工檢視模式（唯讀）。如需刪除紀錄、建立備份或還原名單，請聯絡管理員操作。</div>
+      {% endif %}
+
+      <div class="ref-toolbar">
+        <div class="date-group">
+          <input type="text" id="completedRefSearch" placeholder="搜尋 Tree ID / Item No. / Case No. / 屋邨 / 檔名…" style="min-width:280px;" />
+          <button id="btnRefreshCompletedRefs" class="btn btn-outline btn-sm">重新整理</button>
+          <span id="completedRefStats" class="hint" style="margin:0;"></span>
+        </div>
+        {% if role == 'admin' %}
+        <div class="date-group">
+          <button id="btnCreateRefBackup" class="btn btn-primary btn-sm">建立伺服器備份</button>
+          <a id="btnExportRefBackup" class="btn btn-outline btn-sm" href="./api/completed-referrals/export">下載 JSON 備份</a>
+          <button id="btnToggleRefImport" class="btn btn-outline btn-sm">上傳 JSON 還原</button>
+          <button id="btnClearCompletedRefs" class="btn btn-danger btn-sm">清空名單</button>
+        </div>
+        {% endif %}
+      </div>
+
+      {% if role == 'admin' %}
+      <div id="refImportBox" class="sub-card hidden">
+        <div class="date-group">
+          <input type="file" id="refImportFile" accept=".json,application/json" />
+          <select id="refImportMode">
+            <option value="merge">合併還原（保留現有紀錄並補回缺少項目）</option>
+            <option value="replace">完全覆蓋還原（覆蓋前會自動建立備份）</option>
+          </select>
+          <button id="btnDoRefImport" class="btn btn-success btn-sm">開始匯入還原</button>
+        </div>
+      </div>
+      {% endif %}
+
+      <div id="completedRefMsg" class="status-banner hidden"></div>
+
+      <div class="table-scroll">
+        <table class="tree-table">
+          <thead>
+            <tr>
+              <th style="width:95px;">Item No.</th>
+              <th style="width:140px;">Case No.</th>
+              <th style="width:120px;">Tree ID</th>
+              <th>屋邨</th>
+              <th style="width:105px;">完工日期</th>
+              <th>來源 Word 檔</th>
+              <th style="width:145px;">偵測時間</th>
+              {% if role == 'admin' %}
+              <th style="width:70px;">操作</th>
+              {% endif %}
+            </tr>
+          </thead>
+          <tbody id="completedRefsTbody">
+            <tr><td colspan="{% if role == 'admin' %}8{% else %}7{% endif %}" class="hint">尚無紀錄</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      {% if role == 'admin' %}
+      <div class="backups-section">
+        <div class="backups-header">
+          <h3>伺服器備份快照（管理員・刪除／清空／還原前皆會自動備份）</h3>
+        </div>
+        <div class="table-scroll" style="max-height:220px;">
+          <table class="tree-table">
+            <thead>
+              <tr>
+                <th>備份檔名</th>
+                <th style="width:80px;">類型</th>
+                <th style="width:75px;">筆數</th>
+                <th style="width:150px;">建立時間</th>
+                <th style="width:95px;">操作者</th>
+                <th style="width:230px;">還原／下載</th>
+              </tr>
+            </thead>
+            <tbody id="completedRefBackupsTbody">
+              <tr><td colspan="6" class="hint">尚無伺服器備份</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      {% endif %}
     </section>
 
     <!-- Data Sources Status Bar -->
@@ -78,6 +180,7 @@
         </div>
       </div>
       <div id="inspectAlert" class="alert hidden"></div>
+      <div id="inspectVerifyNote" class="info-banner hidden" style="margin-top:10px;"></div>
     </section>
 
     <!-- Generation Job Result Banner -->

@@ -1,0 +1,1087 @@
+"""Referral completion verification via Word (.docx) After photos + persistent registry.
+
+Provides a 3-layer check for Referral records matched from Referral SummaryTable Excel:
+1. Excel layer: Actual Completion Date / Submitted Completion Report Form 03.
+2. Persistent cache layer: completed_referrals.json (shared across staff, auto-updated).
+3. Word document layer: locates the case folder(s) under configured #Referral List roots
+   by Item No. (or Case No. fallback), reads ONLY word/document.xml (never decompressing
+   large media files), and checks whether the target Tree ID row in the
+   'Photos showing the Mitigations' table already contains an 'After' photo.
+
+Date safety rule (prevents double-reporting when backfilling past dates):
+- A completed referral is ignored ONLY when its completion date (or Word mtime date if
+  no completion date text was filled) is strictly BEFORE the queried work date.
+- If completed ON the queried work date (or after it), the referral remains active so
+  that day's pruning is NOT erroneously also emitted into a Routine Completion Report.
+
+Includes thread-safe atomic persistence, automatic pre-mutation server backups,
+and admin-only backup/restore management.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+import zipfile
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+from lxml import etree
+
+from data_sources import (
+    TREE_ID_RE,
+    ReferralRecord,
+    _norm_key,
+    normalize_item_no,
+    normalize_tree_id,
+    split_paths,
+)
+
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+PIC_NS = "http://schemas.openxmlformats.org/drawingml/2006/picture"
+V_NS = "urn:schemas-microsoft-com:vml"
+
+XML_NS = {
+    "w": W_NS,
+    "a": A_NS,
+    "pic": PIC_NS,
+    "v": V_NS,
+}
+
+# Extracts DD/MM/YYYY or YYYY-MM-DD even when repeated back-to-back like '12/11/202612/11/2026'
+DATE_TOKEN_RE = re.compile(
+    r"(?<!\d)("
+    r"\d{1,2}[/\-.]\d{1,2}[/\-.](?:19|20)\d{2}"
+    r"|(?:19|20)\d{2}[/\-.]\d{1,2}[/\-.]\d{1,2}"
+    r")"
+)
+LEADING_ITEM_RE = re.compile(r"^\s*([A-Z]{0,4}\d{1,6})(?:[\s\-_\(\.\u3000]|$)", re.IGNORECASE)
+COMPLETION_PATH_HINTS = ("finish", "complet", "after", "final", "完工", "完成")
+BACKUP_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+\.json$")
+
+
+def _now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _timestamp_slug() -> str:
+    return datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def parse_date_flexible(raw: str) -> date | None:
+    """Parse common DD/MM/YYYY, YYYY-MM-DD, YYYY/MM/DD date strings."""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    for fmt in (
+        "%Y-%m-%d",
+        "%d/%m/%Y",
+        "%Y/%m/%d",
+        "%d-%m-%Y",
+        "%d.%m.%Y",
+        "%Y.%m.%d",
+        "%Y%m%d",
+    ):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    for token in DATE_TOKEN_RE.findall(s):
+        for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%Y/%m/%d", "%d-%m-%Y", "%d.%m.%Y", "%Y.%m.%d"):
+            try:
+                return datetime.strptime(token, fmt).date()
+            except ValueError:
+                continue
+    return None
+
+
+def format_date_dmy(d: date | None) -> str:
+    return d.strftime("%d/%m/%Y") if d else ""
+
+
+def _item_lookup_keys(item_no: str) -> list[str]:
+    """Return canonical lookup keys for an Item No. (e.g. '0502' -> ['0502', '502'])."""
+    norm = normalize_item_no(item_no)
+    if not norm:
+        return []
+    keys = [norm]
+    if norm.isdigit():
+        stripped = str(int(norm))
+        if stripped not in keys:
+            keys.append(stripped)
+    else:
+        m = re.fullmatch(r"([A-Z]+)0*(\d+)", norm)
+        if m:
+            compact = f"{m.group(1)}{int(m.group(2))}"
+            if compact not in keys:
+                keys.append(compact)
+    return keys
+
+
+def make_referral_entry_key(item_no: str, case_no: str, tree_id: str) -> str:
+    """Build stable key '<REF_ID>|<TREE_ID>' identifying one tree inside one Referral."""
+    tid = normalize_tree_id(tree_id)
+    ref_id = normalize_item_no(item_no) or (case_no or "").strip().upper()
+    if not ref_id or not tid:
+        return ""
+    return f"{ref_id}|{tid}"
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_bytes(raw)
+    last_err: OSError | None = None
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except OSError as exc:
+            last_err = exc
+            time.sleep(0.05 * (attempt + 1))
+    tmp.unlink(missing_ok=True)
+    if last_err is not None:
+        raise last_err
+
+
+# ── Fast Word (.docx) After-Photo Inspector ──────────────────────────────────
+
+
+def _cell_text(tc: etree._Element) -> str:
+    return "".join(tc.xpath(".//w:t/text()", namespaces=XML_NS)).strip()
+
+
+def _cell_has_image(tc: etree._Element) -> bool:
+    if tc.xpath(".//a:blip | .//v:imagedata | .//pic:pic", namespaces=XML_NS):
+        return True
+    return False
+
+
+def _row_cells_by_col(tr: etree._Element) -> dict[int, etree._Element]:
+    """Map logical grid column index -> <w:tc>, accounting for w:gridSpan."""
+    cols: dict[int, etree._Element] = {}
+    col_idx = 0
+    for tc in tr.xpath("w:tc", namespaces=XML_NS):
+        span = 1
+        gs = tc.xpath("w:tcPr/w:gridSpan/@w:val", namespaces=XML_NS)
+        if gs:
+            try:
+                span = max(1, int(gs[0]))
+            except ValueError:
+                span = 1
+        for offset in range(span):
+            cols[col_idx + offset] = tc
+        col_idx += span
+    return cols
+
+
+def inspect_referral_docx(docx_path: Path) -> dict[str, dict[str, Any]]:
+    """Inspect a Referral Form 03 .docx for trees that already have After photos.
+
+    Reads ONLY 'word/document.xml' from the zip archive so even 70+ MB image-heavy
+    documents are inspected in milliseconds without decompressing photos.
+
+    Returns:
+        {
+            "LAO-T0105": {
+                "tree_id": "LAO-T0105",
+                "has_after_photo": True,
+                "completion_date": "2026-11-12",  # ISO YYYY-MM-DD or ""
+                "doc_name": "TSC_Form 03_LAO-2026-022.docx",
+                "doc_path": "...",
+                "doc_mtime": "2026-11-12 17:10:00",
+                "doc_mtime_date": "2026-11-12",
+            },
+            ...
+        }
+    """
+    if not docx_path.is_file():
+        return {}
+
+    try:
+        st = docx_path.stat()
+        mtime_dt = datetime.fromtimestamp(st.st_mtime)
+        doc_mtime = mtime_dt.strftime("%Y-%m-%d %H:%M:%S")
+        doc_mtime_date = mtime_dt.strftime("%Y-%m-%d")
+    except OSError:
+        doc_mtime = ""
+        doc_mtime_date = ""
+
+    try:
+        with zipfile.ZipFile(docx_path, "r") as zf:
+            if "word/document.xml" not in zf.namelist():
+                return {}
+            xml_bytes = zf.read("word/document.xml")
+    except (OSError, zipfile.BadZipFile, KeyError):
+        return {}
+
+    try:
+        root = etree.fromstring(xml_bytes)
+    except etree.XMLSyntaxError:
+        return {}
+
+    tables = root.xpath(".//w:tbl", namespaces=XML_NS)
+
+    # Pass 1: Extract Summary Table 'Date of Completion' per Tree ID as a secondary
+    # fallback ONLY used after an After photo is confirmed in the Mitigations table.
+    summary_dates: dict[str, str] = {}
+    for tbl in tables:
+        rows = tbl.xpath("w:tr", namespaces=XML_NS)
+        hdr_map: dict[str, int] | None = None
+        for tr in rows:
+            col_map = _row_cells_by_col(tr)
+            if hdr_map is None:
+                unique_cells: list[tuple[int, etree._Element, str]] = []
+                seen_tc: set[int] = set()
+                for c, tc in col_map.items():
+                    if id(tc) in seen_tc:
+                        continue
+                    seen_tc.add(id(tc))
+                    unique_cells.append((c, tc, re.sub(r"\s+", " ", _cell_text(tc).lower())))
+                t_cell = next(((c, tc) for c, tc, tx in unique_cells if "tree id" in tx), None)
+                d_cell = next(((c, tc) for c, tc, tx in unique_cells if "completion" in tx), None)
+                if t_cell is not None and d_cell is not None and t_cell[1] is not d_cell[1]:
+                    hdr_map = {"tree": t_cell[0], "date": d_cell[0]}
+                continue
+            tc_tree = col_map.get(hdr_map["tree"])
+            tc_date = col_map.get(hdr_map["date"])
+            if tc_tree is None or tc_date is None:
+                continue
+            d_parsed = parse_date_flexible(_cell_text(tc_date))
+            if not d_parsed:
+                continue
+            for raw_tid in TREE_ID_RE.findall(_cell_text(tc_tree)):
+                summary_dates.setdefault(normalize_tree_id(raw_tid), d_parsed.isoformat())
+
+    # Pass 2: Inspect 'Photos showing the Mitigations' table(s) for After photos.
+    completed: dict[str, dict[str, Any]] = {}
+    for tbl in tables:
+        rows = tbl.xpath("w:tr", namespaces=XML_NS)
+        header_row_idx = -1
+        tree_col = 0
+        after_col: int | None = None
+        date_col: int | None = None
+
+        for r_idx, tr in enumerate(rows):
+            col_map = _row_cells_by_col(tr)
+            unique_cells = []
+            seen_tc = set()
+            for c, tc in col_map.items():
+                if id(tc) in seen_tc:
+                    continue
+                seen_tc.add(id(tc))
+                unique_cells.append((c, tc, re.sub(r"\s+", " ", _cell_text(tc).lower())))
+
+            # Require distinct cells for 'Before' and 'After' so merged instruction rows
+            # like "...the difference before and after the remedial action..." are skipped.
+            before_cell = next(((c, tc) for c, tc, tx in unique_cells if "before" in tx and len(tx) <= 40), None)
+            after_cell = next(
+                (
+                    (c, tc)
+                    for c, tc, tx in unique_cells
+                    if "after" in tx and len(tx) <= 40 and (before_cell is None or tc is not before_cell[1])
+                ),
+                None,
+            )
+            if before_cell is not None and after_cell is not None:
+                header_row_idx = r_idx
+                t_c = next((c for c, tc, tx in unique_cells if "tree" in tx and tc not in (before_cell[1], after_cell[1])), None)
+                if t_c is not None:
+                    tree_col = t_c
+                after_col = after_cell[0]
+                date_col = next(
+                    (
+                        c
+                        for c, tc, tx in unique_cells
+                        if ("completion" in tx or "date" in tx) and tc not in (before_cell[1], after_cell[1])
+                    ),
+                    None,
+                )
+                break
+
+        if header_row_idx < 0 or after_col is None:
+            continue
+
+        current_tree_ids: list[str] = []
+        for tr in rows[header_row_idx + 1 :]:
+            col_map = _row_cells_by_col(tr)
+            tc_tree = col_map.get(tree_col)
+            tc_after = col_map.get(after_col)
+            tc_date = col_map.get(date_col) if date_col is not None else None
+
+            row_tree_ids: list[str] = []
+            if tc_tree is not None:
+                found = [normalize_tree_id(m) for m in TREE_ID_RE.findall(_cell_text(tc_tree))]
+                if found:
+                    row_tree_ids = list(dict.fromkeys(found))
+                    current_tree_ids = row_tree_ids
+            if not row_tree_ids:
+                # Vertically merged continuation row for the same Tree ID(s)
+                row_tree_ids = current_tree_ids
+
+            if not row_tree_ids or tc_after is None:
+                continue
+
+            if not _cell_has_image(tc_after):
+                continue
+
+            # Confirmed After photo! Now extract best completion date.
+            comp_date: date | None = None
+            if tc_date is not None:
+                comp_date = parse_date_flexible(_cell_text(tc_date))
+            if comp_date is None:
+                comp_date = parse_date_flexible(_cell_text(tc_after))
+
+            for tid in row_tree_ids:
+                comp_iso = comp_date.isoformat() if comp_date else summary_dates.get(tid, "")
+                existing = completed.get(tid)
+                # Keep entry; prefer the one with a concrete completion_date
+                if existing is None or (not existing["completion_date"] and comp_iso):
+                    completed[tid] = {
+                        "tree_id": tid,
+                        "has_after_photo": True,
+                        "completion_date": comp_iso,
+                        "doc_name": docx_path.name,
+                        "doc_path": str(docx_path),
+                        "doc_mtime": doc_mtime,
+                        "doc_mtime_date": doc_mtime_date,
+                    }
+
+    return completed
+
+
+# ── Referral Case Folder Indexer (#Referral List) ────────────────────────────
+
+
+def _collect_docx_in_dir(case_dir: Path, max_depth: int = 3) -> list[Path]:
+    """Collect non-temp .docx files under case_dir (up to max_depth), prioritizing finished reports."""
+    found: list[Path] = []
+    queue: list[tuple[Path, int]] = [(case_dir, 0)]
+    while queue:
+        cur, depth = queue.pop(0)
+        try:
+            children = list(cur.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            name = child.name
+            if name.startswith(".") or name.startswith("~$"):
+                continue
+            if child.is_file() and child.suffix.lower() == ".docx":
+                found.append(child)
+            elif child.is_dir() and depth + 1 < max_depth:
+                queue.append((child, depth + 1))
+
+    def _sort_key(p: Path) -> tuple[int, float]:
+        low = str(p).lower()
+        hint_score = 1 if any(h in low for h in COMPLETION_PATH_HINTS) else 0
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        return (hint_score, mtime)
+
+    found.sort(key=_sort_key, reverse=True)
+    return found
+
+
+class ReferralCaseFolderIndex:
+    """Fast per-request index of one or more '#Referral List' root directories."""
+
+    def __init__(self, roots_raw: str = ""):
+        self.roots: list[Path] = [Path(p) for p in split_paths(roots_raw)]
+        self.valid_roots: list[Path] = [r for r in self.roots if r.is_dir()]
+        self._dirs_by_item: dict[str, list[Path]] = {}
+        self._files_by_item: dict[str, list[Path]] = {}
+        self._all_dirs: list[tuple[str, str, Path]] = []  # (upper_name, norm_name, path)
+        self._all_direct_docx: list[tuple[str, Path]] = []  # (upper_name, path)
+        self._doc_scan_cache: dict[str, dict[str, dict[str, Any]]] = {}
+        self._build_index()
+
+    @property
+    def has_roots(self) -> bool:
+        return len(self.valid_roots) > 0
+
+    def _build_index(self) -> None:
+        for root in self.valid_roots:
+            try:
+                children = list(root.iterdir())
+            except OSError:
+                continue
+            for child in children:
+                name = child.name.strip()
+                if not name or name.startswith(".") or name.startswith("~$"):
+                    continue
+                upper = name.upper()
+                if child.is_dir():
+                    self._all_dirs.append((upper, _norm_key(name), child))
+                    m = LEADING_ITEM_RE.match(name)
+                    if m:
+                        for k in _item_lookup_keys(m.group(1)):
+                            self._dirs_by_item.setdefault(k, []).append(child)
+                elif child.is_file() and child.suffix.lower() == ".docx":
+                    self._all_direct_docx.append((upper, child))
+                    m = LEADING_ITEM_RE.match(child.stem)
+                    if m:
+                        for k in _item_lookup_keys(m.group(1)):
+                            self._files_by_item.setdefault(k, []).append(child)
+
+    def find_candidate_docx_files(self, rec: ReferralRecord) -> list[Path]:
+        """Locate candidate .docx files for a ReferralRecord using Item No. (and Case No. fallback)."""
+        if not self.valid_roots:
+            return []
+
+        matched_dirs: list[Path] = []
+        matched_files: list[Path] = []
+        seen_dirs: set[str] = set()
+        seen_files: set[str] = set()
+
+        def _add_dir(p: Path) -> None:
+            k = str(p)
+            if k not in seen_dirs:
+                seen_dirs.add(k)
+                matched_dirs.append(p)
+
+        def _add_file(p: Path) -> None:
+            k = str(p)
+            if k not in seen_files:
+                seen_files.add(k)
+                matched_files.append(p)
+
+        item_keys = _item_lookup_keys(rec.item_no)
+        for ik in item_keys:
+            for d in self._dirs_by_item.get(ik, []):
+                _add_dir(d)
+            for f in self._files_by_item.get(ik, []):
+                _add_file(f)
+
+        # Standalone token fallback in folder/file name if item_no didn't appear at the start
+        if not matched_dirs and not matched_files and item_keys:
+            for ik in item_keys:
+                if len(ik) < 3:
+                    continue
+                pat = re.compile(rf"(?:^|[^A-Z0-9]){re.escape(ik)}(?:[^A-Z0-9]|$)")
+                for upper, _norm, d in self._all_dirs:
+                    if pat.search(upper):
+                        _add_dir(d)
+                for upper, f in self._all_direct_docx:
+                    if pat.search(upper):
+                        _add_file(f)
+
+        # Case No. fallback (e.g. LAO-2026-020 or AS-KWS-CO-2026-001)
+        case_u = (rec.case_no or "").strip().upper()
+        if not matched_dirs and not matched_files and len(case_u) >= 5:
+            for upper, _norm, d in self._all_dirs:
+                if case_u in upper:
+                    _add_dir(d)
+            for upper, f in self._all_direct_docx:
+                if case_u in upper:
+                    _add_file(f)
+
+        # Rank matched directories so folders matching Case No. or Estate come first
+        est_norm = _norm_key(rec.estate)
+        if len(matched_dirs) > 1:
+            def _dir_score(d: Path) -> tuple[int, int]:
+                u = d.name.upper()
+                n = _norm_key(d.name)
+                s_case = 1 if (case_u and case_u in u) else 0
+                s_est = 1 if (est_norm and len(est_norm) >= 4 and est_norm in n) else 0
+                return (s_case, s_est)
+
+            matched_dirs.sort(key=_dir_score, reverse=True)
+
+        docs: list[Path] = []
+        seen_doc_keys: set[str] = set()
+        for f in matched_files:
+            fk = str(f)
+            if fk not in seen_doc_keys:
+                seen_doc_keys.add(fk)
+                docs.append(f)
+        for d in matched_dirs:
+            for f in _collect_docx_in_dir(d):
+                fk = str(f)
+                if fk not in seen_doc_keys:
+                    seen_doc_keys.add(fk)
+                    docs.append(f)
+        return docs
+
+    def scan_docx_cached(self, docx_path: Path) -> dict[str, dict[str, Any]]:
+        key = str(docx_path)
+        if key not in self._doc_scan_cache:
+            self._doc_scan_cache[key] = inspect_referral_docx(docx_path)
+        return self._doc_scan_cache[key]
+
+
+# ── Persistent Completed Referral Registry + Backup / Restore ────────────────
+
+
+class CompletedReferralStore:
+    """Thread-safe JSON store for confirmed completed (Referral, Tree ID) pairs.
+
+    Stored under store_dir/completed_referrals.json with server-side backups in
+    store_dir/completed_referrals_backups/.
+    """
+
+    SCHEMA_VERSION = 1
+    MAX_AUTO_BACKUPS = 50
+
+    def __init__(self, store_dir: Path):
+        self.store_dir = store_dir
+        self.store_dir.mkdir(parents=True, exist_ok=True)
+        self.data_file = self.store_dir / "completed_referrals.json"
+        self.backups_dir = self.store_dir / "completed_referrals_backups"
+        self.backups_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+
+    def _load_unlocked(self) -> dict[str, dict[str, Any]]:
+        if not self.data_file.is_file():
+            return {}
+        try:
+            raw = json.loads(self.data_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        if isinstance(raw, dict):
+            entries = raw.get("entries")
+            if isinstance(entries, dict):
+                return {str(k): dict(v) for k, v in entries.items() if isinstance(v, dict)}
+        return {}
+
+    def _save_unlocked(self, entries: dict[str, dict[str, Any]]) -> None:
+        payload = {
+            "schema_version": self.SCHEMA_VERSION,
+            "updated_at": _now_str(),
+            "count": len(entries),
+            "entries": entries,
+        }
+        _atomic_write_json(self.data_file, payload)
+
+    def _create_backup_unlocked(
+        self,
+        entries: dict[str, dict[str, Any]],
+        *,
+        kind: str = "manual",
+        reason: str = "",
+        actor: str = "",
+    ) -> dict[str, Any]:
+        safe_reason = re.sub(r"[^A-Za-z0-9_\-]+", "_", reason).strip("_")[:32]
+        slug = _timestamp_slug()
+        suffix = f"_{safe_reason}" if safe_reason else ""
+        base_name = f"completed_referrals_{kind}_{slug}{suffix}.json"
+        backup_path = self.backups_dir / base_name
+        seq = 1
+        while backup_path.exists():
+            seq += 1
+            backup_path = self.backups_dir / f"completed_referrals_{kind}_{slug}{suffix}_{seq}.json"
+
+        created_at = _now_str()
+        payload = {
+            "schema_version": self.SCHEMA_VERSION,
+            "backup_kind": kind,
+            "reason": reason or kind,
+            "created_at": created_at,
+            "actor": actor,
+            "count": len(entries),
+            "entries": entries,
+        }
+        _atomic_write_json(backup_path, payload)
+        self._prune_auto_backups_unlocked()
+        try:
+            size_bytes = backup_path.stat().st_size
+        except OSError:
+            size_bytes = 0
+        return {
+            "filename": backup_path.name,
+            "kind": kind,
+            "reason": payload["reason"],
+            "created_at": created_at,
+            "actor": actor,
+            "count": len(entries),
+            "size_bytes": size_bytes,
+        }
+
+    def _prune_auto_backups_unlocked(self) -> None:
+        auto_files = sorted(
+            (p for p in self.backups_dir.glob("completed_referrals_auto_*.json") if p.is_file()),
+            key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+            reverse=True,
+        )
+        for old in auto_files[self.MAX_AUTO_BACKUPS :]:
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _sanitize_entry(key: str, raw: dict[str, Any]) -> dict[str, Any] | None:
+        tree_id = normalize_tree_id(str(raw.get("tree_id") or ""))
+        item_no = normalize_item_no(raw.get("item_no") or "")
+        case_no = str(raw.get("case_no") or "").strip()
+        canonical_key = make_referral_entry_key(item_no, case_no, tree_id) or str(key).strip().upper()
+        if "|" not in canonical_key or not tree_id:
+            return None
+        comp_raw = str(raw.get("completion_date") or "").strip()
+        comp_parsed = parse_date_flexible(comp_raw)
+        comp_iso = comp_parsed.isoformat() if comp_parsed else ""
+        mtime_date_raw = str(raw.get("doc_mtime_date") or "").strip()
+        mtime_parsed = parse_date_flexible(mtime_date_raw)
+        mtime_date_iso = mtime_parsed.isoformat() if mtime_parsed else ""
+        return {
+            "key": canonical_key,
+            "item_no": item_no,
+            "case_no": case_no,
+            "estate": str(raw.get("estate") or "").strip(),
+            "tree_id": tree_id,
+            "completion_date": comp_iso,
+            "doc_name": str(raw.get("doc_name") or "").strip(),
+            "doc_path": str(raw.get("doc_path") or "").strip(),
+            "doc_mtime": str(raw.get("doc_mtime") or "").strip(),
+            "doc_mtime_date": mtime_date_iso,
+            "source": str(raw.get("source") or "word_after_photo").strip(),
+            "detected_at": str(raw.get("detected_at") or _now_str()).strip(),
+            "detected_by": str(raw.get("detected_by") or "").strip(),
+        }
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._load_unlocked())
+
+    def get(self, key: str) -> dict[str, Any] | None:
+        norm_key = (key or "").strip().upper()
+        if not norm_key:
+            return None
+        with self._lock:
+            entries = self._load_unlocked()
+            val = entries.get(norm_key)
+            return dict(val) if val else None
+
+    def list_entries(self, query: str = "") -> list[dict[str, Any]]:
+        q = (query or "").strip().lower()
+        with self._lock:
+            entries = list(self._load_unlocked().values())
+        if q:
+            def _matches(e: dict[str, Any]) -> bool:
+                hay = " ".join(
+                    str(e.get(f, "") or "")
+                    for f in ("key", "item_no", "case_no", "tree_id", "estate", "doc_name", "completion_date")
+                ).lower()
+                return q in hay
+
+            entries = [e for e in entries if _matches(e)]
+        entries.sort(key=lambda e: (str(e.get("detected_at") or ""), str(e.get("key") or "")), reverse=True)
+        return entries
+
+    def record_many(self, new_entries: list[dict[str, Any]]) -> int:
+        """Insert or enrich entries atomically; returns number of newly added keys."""
+        if not new_entries:
+            return 0
+        added = 0
+        changed = False
+        with self._lock:
+            entries = self._load_unlocked()
+            for raw in new_entries:
+                sanitized = self._sanitize_entry(str(raw.get("key") or ""), raw)
+                if not sanitized:
+                    continue
+                k = sanitized["key"]
+                existing = entries.get(k)
+                if existing is None:
+                    entries[k] = sanitized
+                    added += 1
+                    changed = True
+                else:
+                    # Enrich missing fields (e.g., if completion_date or estate was previously blank)
+                    updated = dict(existing)
+                    for field_name in ("completion_date", "case_no", "estate", "doc_name", "doc_path", "doc_mtime", "doc_mtime_date"):
+                        if not updated.get(field_name) and sanitized.get(field_name):
+                            updated[field_name] = sanitized[field_name]
+                            changed = True
+                    entries[k] = updated
+            if changed:
+                self._save_unlocked(entries)
+        return added
+
+    def delete_entry(self, key: str, *, actor: str = "") -> tuple[bool, str]:
+        """Delete one entry after creating an automatic server backup."""
+        norm_key = (key or "").strip().upper()
+        with self._lock:
+            entries = self._load_unlocked()
+            if norm_key not in entries:
+                return False, ""
+            bak = self._create_backup_unlocked(entries, kind="auto", reason="before_delete", actor=actor)
+            del entries[norm_key]
+            self._save_unlocked(entries)
+            return True, bak["filename"]
+
+    def clear_all(self, *, actor: str = "") -> tuple[int, str]:
+        """Clear all entries after creating an automatic server backup."""
+        with self._lock:
+            entries = self._load_unlocked()
+            removed = len(entries)
+            if removed == 0:
+                return 0, ""
+            bak = self._create_backup_unlocked(entries, kind="auto", reason="before_clear", actor=actor)
+            self._save_unlocked({})
+            return removed, bak["filename"]
+
+    def create_backup(self, *, reason: str = "manual", actor: str = "") -> dict[str, Any]:
+        with self._lock:
+            entries = self._load_unlocked()
+            return self._create_backup_unlocked(entries, kind="manual", reason=reason, actor=actor)
+
+    def export_payload(self, *, actor: str = "") -> dict[str, Any]:
+        with self._lock:
+            entries = self._load_unlocked()
+        return {
+            "schema_version": self.SCHEMA_VERSION,
+            "exported_at": _now_str(),
+            "exported_by": actor,
+            "count": len(entries),
+            "entries": entries,
+        }
+
+    def list_backups(self) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        with self._lock:
+            files = sorted(
+                (p for p in self.backups_dir.glob("*.json") if p.is_file()),
+                key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+                reverse=True,
+            )
+            for p in files:
+                try:
+                    st = p.stat()
+                    meta = json.loads(p.read_text(encoding="utf-8"))
+                    entries = meta.get("entries") if isinstance(meta, dict) else {}
+                    cnt = len(entries) if isinstance(entries, dict) else 0
+                    items.append(
+                        {
+                            "filename": p.name,
+                            "kind": str(meta.get("backup_kind") or ("auto" if "_auto_" in p.name else "manual")),
+                            "reason": str(meta.get("reason") or ""),
+                            "created_at": str(
+                                meta.get("created_at")
+                                or datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+                            ),
+                            "actor": str(meta.get("actor") or ""),
+                            "count": cnt,
+                            "size_bytes": st.st_size,
+                        }
+                    )
+                except (OSError, json.JSONDecodeError):
+                    continue
+        return items
+
+    def get_backup_path(self, filename: str) -> Path | None:
+        safe = Path(filename).name
+        if not safe or safe != filename or not BACKUP_FILENAME_RE.fullmatch(safe):
+            return None
+        cand = (self.backups_dir / safe).resolve()
+        try:
+            cand.relative_to(self.backups_dir.resolve())
+        except ValueError:
+            return None
+        return cand if cand.is_file() else None
+
+    def restore_from_payload(
+        self,
+        payload: Any,
+        *,
+        mode: str = "merge",
+        actor: str = "",
+        source_label: str = "upload",
+    ) -> dict[str, Any]:
+        """Validate and restore entries from a backup JSON object ('merge' or 'replace')."""
+        if mode not in ("merge", "replace"):
+            raise ValueError("還原模式只支援 merge（合併）或 replace（覆蓋）")
+        if not isinstance(payload, dict):
+            raise ValueError("備份檔格式錯誤：必須為 JSON 物件")
+
+        raw_entries = payload.get("entries")
+        parsed_items: list[tuple[str, dict[str, Any]]] = []
+        if isinstance(raw_entries, dict):
+            for k, v in raw_entries.items():
+                if isinstance(v, dict):
+                    parsed_items.append((str(k), v))
+        elif isinstance(raw_entries, list):
+            for v in raw_entries:
+                if isinstance(v, dict):
+                    parsed_items.append((str(v.get("key") or ""), v))
+        else:
+            raise ValueError("備份檔缺少有效的 entries 欄位")
+
+        incoming: dict[str, dict[str, Any]] = {}
+        for k, v in parsed_items:
+            sanitized = self._sanitize_entry(k, v)
+            if sanitized:
+                incoming[sanitized["key"]] = sanitized
+
+        with self._lock:
+            current = self._load_unlocked()
+            pre_bak_name = ""
+            if current:
+                pre_bak = self._create_backup_unlocked(
+                    current,
+                    kind="auto",
+                    reason=f"before_restore_{mode}",
+                    actor=actor,
+                )
+                pre_bak_name = pre_bak["filename"]
+
+            if mode == "replace":
+                merged = dict(incoming)
+            else:
+                merged = dict(current)
+                for k, v in incoming.items():
+                    if k not in merged:
+                        merged[k] = v
+                    else:
+                        # Fill any missing fields from backup
+                        upd = dict(merged[k])
+                        for fn in ("completion_date", "case_no", "estate", "doc_name", "doc_path", "doc_mtime", "doc_mtime_date"):
+                            if not upd.get(fn) and v.get(fn):
+                                upd[fn] = v[fn]
+                        merged[k] = upd
+
+            self._save_unlocked(merged)
+
+        return {
+            "mode": mode,
+            "source": source_label,
+            "incoming_count": len(incoming),
+            "total_count": len(merged),
+            "pre_restore_backup": pre_bak_name,
+        }
+
+    def restore_from_backup_file(
+        self,
+        filename: str,
+        *,
+        mode: str = "merge",
+        actor: str = "",
+    ) -> dict[str, Any]:
+        bpath = self.get_backup_path(filename)
+        if not bpath:
+            raise FileNotFoundError("找不到指定的備份檔")
+        try:
+            payload = json.loads(bpath.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"無法讀取備份檔：{exc}") from exc
+        return self.restore_from_payload(payload, mode=mode, actor=actor, source_label=bpath.name)
+
+
+# ── 3-Layer Referral Completion Evaluator ────────────────────────────────────
+
+
+@dataclass
+class ReferralEvalResult:
+    active_referrals: list[ReferralRecord] = field(default_factory=list)
+    ignored_referrals: list[dict[str, Any]] = field(default_factory=list)
+    uncertain_notes: list[str] = field(default_factory=list)
+    newly_recorded_count: int = 0
+
+
+def _ref_label(rec: ReferralRecord) -> str:
+    if rec.item_no and rec.case_no:
+        return f"{rec.item_no} ({rec.case_no})"
+    return rec.item_no or rec.case_no or "Referral"
+
+
+def _is_completed_before_target(
+    comp_date: date | None,
+    fallback_mtime_date: date | None,
+    target_date: date,
+) -> tuple[bool, str]:
+    """Return (should_ignore_for_target_date, caution_note_if_not_ignored)."""
+    if comp_date is not None:
+        if comp_date < target_date:
+            return True, ""
+        if comp_date == target_date:
+            return False, f"完工日 {format_date_dmy(comp_date)} 與本次工作日期相同，維持 Referral"
+        return False, f"完工日 {format_date_dmy(comp_date)} 晚於本次工作日期，維持 Referral"
+    if fallback_mtime_date is not None and fallback_mtime_date < target_date:
+        return True, ""
+    return False, "Word 已有 After 相片但未填完工日，請人工確認"
+
+
+def evaluate_tree_referrals(
+    *,
+    tree_id: str,
+    ref_matches: list[ReferralRecord],
+    target_date: date,
+    folder_index: ReferralCaseFolderIndex | None,
+    store: CompletedReferralStore | None,
+    detected_by: str = "",
+) -> ReferralEvalResult:
+    """Evaluate all Excel Referral matches for one tree against a target work date."""
+    res = ReferralEvalResult()
+    if not tree_id or not ref_matches:
+        return res
+
+    tid = normalize_tree_id(tree_id)
+    for rec in ref_matches:
+        label = _ref_label(rec)
+        ref_date = parse_date_flexible(rec.date_of_referral)
+        insp_date = parse_date_flexible(rec.actual_inspection_date)
+        entry_key = make_referral_entry_key(rec.item_no, rec.case_no, tid)
+
+        # Layer 1: Excel Actual Completion Date / N/A / Submitted Completion Report
+        excel_comp_raw = (rec.actual_completion_date or "").strip()
+        excel_comp_date = parse_date_flexible(excel_comp_raw)
+        if excel_comp_date is not None:
+            if excel_comp_date < target_date:
+                res.ignored_referrals.append(
+                    {
+                        "key": entry_key,
+                        "label": label,
+                        "item_no": rec.item_no,
+                        "case_no": rec.case_no,
+                        "source": "excel",
+                        "completion_date": excel_comp_date.isoformat(),
+                        "reason": f"Excel 已標記完工（{format_date_dmy(excel_comp_date)}）",
+                    }
+                )
+                continue
+            else:
+                res.active_referrals.append(rec)
+                continue
+
+        if excel_comp_raw.upper() in ("N/A", "NA", "NIL", "NONE"):
+            anchor = insp_date or ref_date
+            if anchor is not None and anchor < target_date:
+                res.ignored_referrals.append(
+                    {
+                        "key": entry_key,
+                        "label": label,
+                        "item_no": rec.item_no,
+                        "case_no": rec.case_no,
+                        "source": "excel_na",
+                        "completion_date": "",
+                        "reason": "Excel 完工欄標記 N/A（無須修剪／已轉介處理）",
+                    }
+                )
+                continue
+
+        # Layer 2: Persistent Completed Referral Cache
+        cached = store.get(entry_key) if (store and entry_key) else None
+        if cached is not None:
+            c_date = parse_date_flexible(cached.get("completion_date", ""))
+            m_date = parse_date_flexible(cached.get("doc_mtime_date", ""))
+            should_ignore, caution = _is_completed_before_target(c_date, m_date, target_date)
+            if should_ignore:
+                date_note = (
+                    f"完工日 {format_date_dmy(c_date)}"
+                    if c_date
+                    else f"檔案日期 {format_date_dmy(m_date)}"
+                )
+                res.ignored_referrals.append(
+                    {
+                        "key": entry_key,
+                        "label": label,
+                        "item_no": rec.item_no,
+                        "case_no": rec.case_no,
+                        "source": "cache",
+                        "completion_date": c_date.isoformat() if c_date else "",
+                        "doc_name": cached.get("doc_name", ""),
+                        "reason": f"名單記錄已完工（{date_note}，{cached.get('doc_name') or 'Word After 相片'}）",
+                    }
+                )
+                continue
+            else:
+                res.active_referrals.append(rec)
+                if caution:
+                    res.uncertain_notes.append(f"{label}：{caution}")
+                continue
+
+        # Layer 3: On-demand scan of Referral Case Word (.docx) under #Referral List
+        word_match: dict[str, Any] | None = None
+        if folder_index and folder_index.has_roots:
+            candidates = folder_index.find_candidate_docx_files(rec)
+            for doc_path in candidates:
+                scanned_trees = folder_index.scan_docx_cached(doc_path)
+                if not scanned_trees:
+                    continue
+                if tid in scanned_trees:
+                    word_match = scanned_trees[tid]
+                    # Persist ALL trees with After photos discovered in this confirmed Referral Word
+                    if store is not None:
+                        batch: list[dict[str, Any]] = []
+                        for found_tid, info in scanned_trees.items():
+                            k = make_referral_entry_key(rec.item_no, rec.case_no, found_tid)
+                            if not k:
+                                continue
+                            batch.append(
+                                {
+                                    "key": k,
+                                    "item_no": rec.item_no,
+                                    "case_no": rec.case_no,
+                                    "estate": rec.estate,
+                                    "tree_id": found_tid,
+                                    "completion_date": info.get("completion_date", ""),
+                                    "doc_name": info.get("doc_name", doc_path.name),
+                                    "doc_path": info.get("doc_path", str(doc_path)),
+                                    "doc_mtime": info.get("doc_mtime", ""),
+                                    "doc_mtime_date": info.get("doc_mtime_date", ""),
+                                    "source": "word_after_photo",
+                                    "detected_at": _now_str(),
+                                    "detected_by": detected_by,
+                                }
+                            )
+                        res.newly_recorded_count += store.record_many(batch)
+                    break
+
+        if word_match is not None:
+            w_date = parse_date_flexible(word_match.get("completion_date", ""))
+            m_date = parse_date_flexible(word_match.get("doc_mtime_date", ""))
+            should_ignore, caution = _is_completed_before_target(w_date, m_date, target_date)
+            if should_ignore:
+                date_note = (
+                    f"完工日 {format_date_dmy(w_date)}"
+                    if w_date
+                    else f"檔案日期 {format_date_dmy(m_date)}"
+                )
+                res.ignored_referrals.append(
+                    {
+                        "key": entry_key,
+                        "label": label,
+                        "item_no": rec.item_no,
+                        "case_no": rec.case_no,
+                        "source": "word_after_photo",
+                        "completion_date": w_date.isoformat() if w_date else "",
+                        "doc_name": word_match.get("doc_name", ""),
+                        "reason": f"偵測到 Word 已有 After 相片（{date_note}，已加入忽略名單）",
+                    }
+                )
+                continue
+            else:
+                res.active_referrals.append(rec)
+                if caution:
+                    res.uncertain_notes.append(f"{label}：{caution}")
+                continue
+
+        # Fallback: Excel Submitted Completion Report = Y (no date in Excel or Word)
+        sub_flag = (rec.submitted_completion_report or "").strip().upper()
+        if sub_flag in ("Y", "YES") and ref_date is not None and ref_date < target_date:
+            res.ignored_referrals.append(
+                {
+                    "key": entry_key,
+                    "label": label,
+                    "item_no": rec.item_no,
+                    "case_no": rec.case_no,
+                    "source": "excel_submitted",
+                    "completion_date": "",
+                    "reason": "Excel 已標記提交完工報告（Y）",
+                }
+            )
+            continue
+
+        # Otherwise still an active referral!
+        res.active_referrals.append(rec)
+
+    return res
