@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+web_data/
+.pytest_cache/
+*.tmp
+~$*.docx

@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+"""Internal LAN web server for Housing Report Preparation (Form 3 Routine).
+
+Complies with intranet-portal PLUGIN_CONTRACT.md:
+- Listens on 127.0.0.1:8768 by default (reverse-proxied at /apps/housing-report-preparation/)
+- Exempt GET /health endpoint
+- Relative frontend routes (./static/..., ./api/...)
+- Trusted X-Portal-Secret / X-Portal-User / X-Portal-Role headers
+- Single-worker queue + single-folder content-aware overwrite protection
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import queue
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+from flask import Flask, jsonify, render_template, request, send_file
+
+from data_sources import (
+    EstateRegistry,
+    find_latest_excel,
+    find_tram_estate_dir,
+    list_recent_attendance_dates,
+    load_attendance_for_date,
+    load_referral_and_estates,
+    load_tram_tree_data,
+    normalize_tree_id,
+    scan_photo_folder,
+)
+from docx_builder import (
+    build_form3_docx,
+    build_output_filename,
+    inspect_existing_docx,
+)
+from pdf_plan import extract_location_plans
+
+APP_DIR = Path(__file__).resolve().parent
+APP_ID = "housing-report-preparation"
+APP_VERSION = "v1.0"
+DEFAULT_TEMPLATE_PATH = APP_DIR / "templates_docx" / "TSC_Form_03_Blank_Template.docx"
+
+
+def _resolve_data_dir() -> Path:
+    env_dir = os.environ.get("INTRANET_DATA_DIR", "").strip()
+    if env_dir:
+        d = Path(env_dir) / "shared" / APP_ID
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    d = APP_DIR / "web_data"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _load_portal_secret() -> str:
+    env_secret = os.environ.get("PORTAL_SHARED_SECRET", "").strip()
+    if env_secret:
+        return env_secret
+    data_root = os.environ.get("INTRANET_DATA_DIR", "").strip()
+    if data_root:
+        key_file = Path(data_root) / "portal_secret.key"
+        if key_file.is_file():
+            try:
+                return key_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                pass
+    return ""
+
+
+def _portal_internal_url() -> str:
+    return os.environ.get("PORTAL_INTERNAL_URL", "http://127.0.0.1:80").strip().rstrip("/")
+
+
+def _report_portal_audit(payload: dict[str, Any]) -> None:
+    secret = _load_portal_secret()
+    portal_url = _portal_internal_url()
+    if not secret or not portal_url:
+        return
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        f"{portal_url}/api/internal/audit",
+        data=body,
+        method="POST",
+        headers={
+            "X-Portal-Secret": secret,
+            "Content-Type": "application/json; charset=utf-8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2.5):
+            pass
+    except Exception:
+        pass
+
+
+def _now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _file_meta(path: Path | None) -> dict[str, Any]:
+    if not path or not path.is_file():
+        return {"found": False, "name": "", "path": "", "mtime": ""}
+    try:
+        mtime = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+    except OSError:
+        mtime = ""
+    return {"found": True, "name": path.name, "path": str(path), "mtime": mtime}
+
+
+def _next_versioned_path(output_dir: Path, filename: str) -> Path:
+    stem = Path(filename).stem
+    suffix = Path(filename).suffix
+    v = 2
+    while True:
+        cand = output_dir / f"{stem}_v{v}{suffix}"
+        if not cand.exists():
+            return cand
+        v += 1
+
+
+def create_app(data_dir: Path | None = None, template_path: Path | None = None) -> Flask:
+    app = Flask(
+        __name__,
+        template_folder=str(APP_DIR / "templates"),
+        static_folder=str(APP_DIR / "static"),
+    )
+
+    store_dir = data_dir or _resolve_data_dir()
+    store_dir.mkdir(parents=True, exist_ok=True)
+    jobs_dir = store_dir / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    settings_file = store_dir / "settings.json"
+    history_file = store_dir / "history.json"
+    tpl_path = template_path or DEFAULT_TEMPLATE_PATH
+
+    state_lock = threading.Lock()
+    job_queue: queue.Queue[str] = queue.Queue()
+    jobs: dict[str, dict[str, Any]] = {}
+    worker_busy = {"busy": False}
+
+    default_settings = {
+        "referral_path": "",
+        "attendance_path": "",
+        "tram_root": "",
+        "photo_root": "",
+        "output_dir": "",
+    }
+
+    def load_settings() -> dict[str, str]:
+        with state_lock:
+            if settings_file.is_file():
+                try:
+                    data = json.loads(settings_file.read_text(encoding="utf-8"))
+                    merged = dict(default_settings)
+                    for k in default_settings:
+                        if isinstance(data.get(k), str):
+                            merged[k] = data[k].strip()
+                    return merged
+                except Exception:
+                    pass
+            return dict(default_settings)
+
+    def save_settings(new_cfg: dict[str, str]) -> dict[str, str]:
+        merged = load_settings()
+        for k in default_settings:
+            if k in new_cfg and isinstance(new_cfg[k], str):
+                merged[k] = new_cfg[k].strip()
+        with state_lock:
+            settings_file.write_text(
+                json.dumps(merged, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        return merged
+
+    def load_history() -> dict[str, dict[str, Any]]:
+        with state_lock:
+            if history_file.is_file():
+                try:
+                    data = json.loads(history_file.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        return data
+                except Exception:
+                    pass
+            return {}
+
+    def record_history(key: str, entry: dict[str, Any]) -> None:
+        with state_lock:
+            hist = {}
+            if history_file.is_file():
+                try:
+                    hist = json.loads(history_file.read_text(encoding="utf-8"))
+                except Exception:
+                    hist = {}
+            hist[key] = entry
+            history_file.write_text(
+                json.dumps(hist, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+
+    def _current_user() -> tuple[str, str]:
+        secret = _load_portal_secret()
+        hdr_secret = request.headers.get("X-Portal-Secret", "").strip()
+        if secret and hmac.compare_digest(secret, hdr_secret):
+            user = request.headers.get("X-Portal-User", "").strip() or "user"
+            role = request.headers.get("X-Portal-Role", "").strip() or "user"
+            return user, role
+        # Standalone mode (no portal secret configured)
+        if not secret:
+            return "local", "admin"
+        return "anonymous", "user"
+
+    def _process_job(job_id: str) -> None:
+        with state_lock:
+            job = jobs.get(job_id)
+            if not job:
+                return
+            job["status"] = "running"
+            job["started_at"] = _now_str()
+            worker_busy["busy"] = True
+
+        t0 = time.time()
+        try:
+            cfg = load_settings()
+            work_date = datetime.strptime(job["date"], "%Y-%m-%d").date()
+            tram_root = Path(cfg["tram_root"]) if cfg["tram_root"] else None
+            output_dir = Path(cfg["output_dir"]) if (job.get("save_to_server") and cfg["output_dir"]) else None
+            job_out_dir = jobs_dir / job_id
+            job_out_dir.mkdir(parents=True, exist_ok=True)
+
+            results: list[dict[str, Any]] = []
+            for est_req in job["estates"]:
+                estate_eng = est_req["estate_english"].strip()
+                estate_prefix = est_req.get("estate_prefix", "").strip().upper()
+                tree_ids = [normalize_tree_id(t) for t in est_req.get("tree_ids", []) if t.strip()]
+                save_mode = est_req.get("save_mode", "normal")  # "normal" | "new_version"
+
+                if not tree_ids:
+                    results.append(
+                        {
+                            "estate_english": estate_eng,
+                            "status": "skipped",
+                            "message": "未選擇任何樹木",
+                        }
+                    )
+                    continue
+
+                filename = build_output_filename(estate_eng, work_date)
+                server_dest: Path | None = None
+                overwrite_note = ""
+
+                if output_dir:
+                    existing = inspect_existing_docx(output_dir, filename)
+                    if existing.status == "locked":
+                        results.append(
+                            {
+                                "estate_english": estate_eng,
+                                "filename": filename,
+                                "status": "blocked",
+                                "message": existing.reason,
+                            }
+                        )
+                        continue
+                    elif existing.status == "edited":
+                        if save_mode == "new_version":
+                            server_dest = _next_versioned_path(output_dir, filename)
+                            overwrite_note = f"原檔已人工編輯受保護，已另存為 {server_dest.name}"
+                        else:
+                            results.append(
+                                {
+                                    "estate_english": estate_eng,
+                                    "filename": filename,
+                                    "status": "blocked",
+                                    "message": existing.reason,
+                                }
+                            )
+                            continue
+                    elif existing.status == "draft":
+                        if save_mode == "new_version":
+                            server_dest = _next_versioned_path(output_dir, filename)
+                            overwrite_note = f"原草稿已保留，另存為 {server_dest.name}"
+                        else:
+                            results.append(
+                                {
+                                    "estate_english": estate_eng,
+                                    "filename": filename,
+                                    "status": "skipped",
+                                    "message": "資料夾已有草稿（預設略過，可選擇「另存新版本」）",
+                                }
+                            )
+                            continue
+                    else:
+                        server_dest = output_dir / filename
+
+                # Load TRAM tree data & PDF plans
+                tram_dir = find_tram_estate_dir(tram_root, estate_prefix) if tram_root else None
+                tram_trees = load_tram_tree_data(tram_dir) if tram_dir else {}
+                pdf_paths = sorted(tram_dir.glob("*.pdf")) if tram_dir else []
+
+                tree_rows: list[dict[str, str]] = []
+                missing_in_tram: list[str] = []
+                for tid in tree_ids:
+                    info = tram_trees.get(tid)
+                    if info:
+                        tree_rows.append(info)
+                    else:
+                        missing_in_tram.append(tid)
+                        tree_rows.append(
+                            {
+                                "tree_id": tid,
+                                "species": "",
+                                "dbh": "",
+                                "height": "",
+                                "crown_spread": "",
+                            }
+                        )
+
+                plan_res = extract_location_plans(pdf_paths, tree_ids)
+
+                # Always build into job_out_dir for browser download
+                download_name = server_dest.name if server_dest else filename
+                local_out = job_out_dir / download_name
+                build_form3_docx(
+                    template_path=tpl_path,
+                    output_path=local_out,
+                    estate_english=estate_eng,
+                    work_date=work_date,
+                    trees=tree_rows,
+                    plan_crops=plan_res.crops,
+                )
+
+                saved_server_path = ""
+                if server_dest is not None:
+                    server_dest.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_s = server_dest.with_suffix(".docx.tmp")
+                    tmp_s.write_bytes(local_out.read_bytes())
+                    os.replace(tmp_s, server_dest)
+                    saved_server_path = str(server_dest)
+
+                hist_key = f"{job['date']}|{estate_eng}"
+                record_history(
+                    hist_key,
+                    {
+                        "username": job["username"],
+                        "timestamp": _now_str(),
+                        "filename": download_name,
+                        "tree_count": len(tree_rows),
+                        "saved_server_path": saved_server_path,
+                    },
+                )
+
+                results.append(
+                    {
+                        "estate_english": estate_eng,
+                        "filename": download_name,
+                        "status": "success",
+                        "tree_count": len(tree_rows),
+                        "plan_crops": len(plan_res.crops),
+                        "missing_in_tram": missing_in_tram,
+                        "missing_in_pdf": plan_res.missing_trees,
+                        "saved_server_path": saved_server_path,
+                        "note": overwrite_note,
+                    }
+                )
+
+            elapsed = round(time.time() - t0, 2)
+            ok_count = sum(1 for r in results if r["status"] == "success")
+            with state_lock:
+                job["results"] = results
+                job["status"] = "done"
+                job["finished_at"] = _now_str()
+                job["elapsed_s"] = elapsed
+
+            _report_portal_audit(
+                {
+                    "username": job["username"],
+                    "client_ip": job.get("client_ip", ""),
+                    "app_id": APP_ID,
+                    "action": "generate",
+                    "source_name": f"{job['date']} ({len(job['estates'])} estates)",
+                    "status": "success" if ok_count > 0 else "skipped",
+                    "elapsed_s": elapsed,
+                    "summary": f"日期 {job['date']}・成功生成 {ok_count}/{len(results)} 份 Form 3",
+                    "output_target": cfg.get("output_dir", "") if job.get("save_to_server") else "browser_download",
+                }
+            )
+        except Exception as exc:
+            with state_lock:
+                job["status"] = "error"
+                job["error"] = str(exc)
+                job["finished_at"] = _now_str()
+        finally:
+            with state_lock:
+                worker_busy["busy"] = False
+
+    def _worker_loop() -> None:
+        while True:
+            jid = job_queue.get()
+            try:
+                _process_job(jid)
+            finally:
+                job_queue.task_done()
+
+    threading.Thread(target=_worker_loop, daemon=True).start()
+
+    # ── Routes ────────────────────────────────────────────────────────────────
+
+    @app.get("/health")
+    def health():
+        return jsonify(
+            {
+                "status": "ok",
+                "version": APP_VERSION,
+                "busy": worker_busy["busy"],
+                "queue_pending": job_queue.qsize(),
+            }
+        )
+
+    @app.get("/")
+    def index():
+        user, role = _current_user()
+        return render_template("index.html", username=user, role=role, version=APP_VERSION)
+
+    @app.get("/api/status")
+    def api_status():
+        user, role = _current_user()
+        cfg = load_settings()
+        ref_file = find_latest_excel(cfg["referral_path"], keyword="referral") or find_latest_excel(cfg["referral_path"])
+        att_file = find_latest_excel(cfg["attendance_path"], keyword="attendance") or find_latest_excel(cfg["attendance_path"])
+        recent_dates = list_recent_attendance_dates(att_file) if att_file else []
+
+        return jsonify(
+            {
+                "username": user,
+                "role": role,
+                "version": APP_VERSION,
+                "settings": cfg,
+                "sources": {
+                    "referral": _file_meta(ref_file),
+                    "attendance": _file_meta(att_file),
+                    "tram_root_ok": bool(cfg["tram_root"] and Path(cfg["tram_root"]).is_dir()),
+                    "photo_root_ok": bool(cfg["photo_root"] and Path(cfg["photo_root"]).is_dir()),
+                    "output_dir_ok": bool(cfg["output_dir"] and Path(cfg["output_dir"]).is_dir()),
+                },
+                "recent_dates": recent_dates,
+            }
+        )
+
+    @app.post("/api/settings")
+    def api_save_settings():
+        _, role = _current_user()
+        if role != "admin":
+            return jsonify({"error": "只有管理員可以修改內網路徑設定"}), 403
+        payload = request.get_json(silent=True) or {}
+        saved = save_settings(payload)
+        return jsonify({"ok": True, "settings": saved})
+
+    @app.get("/api/inspect")
+    def api_inspect():
+        date_str = (request.args.get("date") or "").strip()
+        if not date_str:
+            return jsonify({"error": "請選擇工作日期（YYYY-MM-DD）"}), 400
+        try:
+            target_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+        except ValueError:
+            return jsonify({"error": "日期格式錯誤，請使用 YYYY-MM-DD"}), 400
+
+        cfg = load_settings()
+        ref_file = find_latest_excel(cfg["referral_path"], keyword="referral") or find_latest_excel(cfg["referral_path"])
+        att_file = find_latest_excel(cfg["attendance_path"], keyword="attendance") or find_latest_excel(cfg["attendance_path"])
+        if not att_file:
+            return jsonify({"error": "尚未設定或找不到每日工作 Excel（ALL attendance GA.xlsx）"}), 400
+
+        referrals_by_tree: dict[str, list[Any]] = {}
+        registry = EstateRegistry()
+        if ref_file:
+            referrals_by_tree, registry = load_referral_and_estates(ref_file)
+
+        attendance = load_attendance_for_date(att_file, target_date)
+        tram_root = Path(cfg["tram_root"]) if cfg["tram_root"] else None
+        photo_root = Path(cfg["photo_root"]) if cfg["photo_root"] else None
+        output_dir = Path(cfg["output_dir"]) if cfg["output_dir"] else None
+        history = load_history()
+
+        estates_out: list[dict[str, Any]] = []
+        for raw_estate, items in attendance.items():
+            sample_tid = next((it.tree_id for it in items if it.tree_id), "")
+            est_info = registry.lookup(raw_estate, sample_tid)
+            estate_eng = est_info.english_name if est_info else raw_estate
+            estate_chi = est_info.chinese_name if est_info else ""
+            estate_prefix = (
+                est_info.prefix
+                if est_info
+                else (sample_tid.split("-", 1)[0].upper() if "-" in sample_tid else "")
+            )
+
+            # Pre-scan photo folder to get staff_done_mark & KSxxxx refs
+            pure_pruning_ids = [it.tree_id for it in items if it.is_pure_pruning and it.tree_id]
+            photo_check = scan_photo_folder(photo_root, target_date, estate_chi, pure_pruning_ids)
+
+            # Load TRAM tree data & PDF availability
+            tram_dir = find_tram_estate_dir(tram_root, estate_prefix) if tram_root else None
+            tram_trees = load_tram_tree_data(tram_dir) if tram_dir else {}
+            pdf_files = [p.name for p in sorted(tram_dir.glob("*.pdf"))] if tram_dir else []
+
+            classified_trees: list[dict[str, Any]] = []
+            routine_count = 0
+            for it in items:
+                tid = it.tree_id
+                ref_matches = referrals_by_tree.get(tid, []) if tid else []
+                photo_ks = photo_check.photo_ks_refs.get(tid, "")
+                tram_info = tram_trees.get(tid) if tid else None
+
+                if not it.is_pure_pruning:
+                    category = "non_routine"
+                    reason = it.non_routine_reason
+                    default_selected = False
+                elif ref_matches or photo_ks:
+                    category = "referral"
+                    parts = []
+                    if ref_matches:
+                        latest_ref = ref_matches[-1]
+                        parts.append(
+                            f"Referral: {latest_ref.case_no or latest_ref.item_no} ({latest_ref.date_of_referral})"
+                        )
+                    if photo_ks:
+                        parts.append(f"相片資料夾標記 {photo_ks}")
+                    reason = "；".join(parts)
+                    default_selected = False
+                else:
+                    category = "routine"
+                    reason = "Routine 修剪"
+                    default_selected = True
+                    routine_count += 1
+
+                classified_trees.append(
+                    {
+                        "tree_id": tid,
+                        "raw_text": it.raw_text,
+                        "category": category,
+                        "reason": reason,
+                        "note": it.note,
+                        "selected": default_selected,
+                        "in_tram": tram_info is not None,
+                        "species": tram_info["species"] if tram_info else "",
+                        "dbh": tram_info["dbh"] if tram_info else "",
+                        "height": tram_info["height"] if tram_info else "",
+                        "crown_spread": tram_info["crown_spread"] if tram_info else "",
+                        "referrals": [r.to_dict() for r in ref_matches],
+                    }
+                )
+
+            filename = build_output_filename(estate_eng, target_date)
+            existing = inspect_existing_docx(output_dir, filename)
+            hist_entry = history.get(f"{date_str}|{estate_eng}")
+
+            # Default estate checkbox: checked only if has routine trees, not already existing/protected, and no staff_done_mark
+            estate_default_checked = (
+                routine_count > 0
+                and existing.status == "new"
+                and not photo_check.staff_done_mark
+            )
+
+            estates_out.append(
+                {
+                    "estate_english": estate_eng,
+                    "estate_chinese": estate_chi,
+                    "estate_prefix": estate_prefix,
+                    "raw_estate_name": raw_estate,
+                    "output_filename": filename,
+                    "routine_count": routine_count,
+                    "total_count": len(classified_trees),
+                    "default_checked": estate_default_checked,
+                    "tram_found": tram_dir is not None,
+                    "tram_tree_count": len(tram_trees),
+                    "pdf_files": pdf_files,
+                    "photo_check": photo_check.to_dict(),
+                    "existing_file": existing.to_dict(),
+                    "last_generated": hist_entry,
+                    "trees": classified_trees,
+                }
+            )
+
+        return jsonify(
+            {
+                "date": date_str,
+                "referral_file": _file_meta(ref_file),
+                "attendance_file": _file_meta(att_file),
+                "estates": estates_out,
+            }
+        )
+
+    @app.post("/api/generate")
+    def api_generate():
+        user, _ = _current_user()
+        payload = request.get_json(silent=True) or {}
+        date_str = (payload.get("date") or "").strip()
+        estates = payload.get("estates") or []
+        save_to_server = bool(payload.get("save_to_server", True))
+
+        if not date_str or not estates:
+            return jsonify({"error": "請選擇日期與至少一個屋邨"}), 400
+        try:
+            datetime.strptime(date_str, "%Y-%m-%d")
+        except ValueError:
+            return jsonify({"error": "日期格式錯誤"}), 400
+
+        job_id = uuid.uuid4().hex[:12]
+        job = {
+            "job_id": job_id,
+            "date": date_str,
+            "username": user,
+            "client_ip": request.headers.get("X-Forwarded-For", request.remote_addr or ""),
+            "save_to_server": save_to_server,
+            "estates": estates,
+            "status": "queued",
+            "created_at": _now_str(),
+            "results": [],
+        }
+        with state_lock:
+            jobs[job_id] = job
+        job_queue.put(job_id)
+        return jsonify({"job_id": job_id, "status": "queued"})
+
+    @app.get("/api/jobs/<job_id>")
+    def api_job_status(job_id: str):
+        with state_lock:
+            job = jobs.get(job_id)
+            if not job:
+                return jsonify({"error": "找不到任務"}), 404
+            return jsonify(job)
+
+    @app.get("/api/jobs/<job_id>/download/<path:filename>")
+    def api_download_one(job_id: str, filename: str):
+        safe = Path(filename).name
+        target = jobs_dir / job_id / safe
+        if not target.is_file():
+            return jsonify({"error": "找不到檔案"}), 404
+        return send_file(target, as_attachment=True, download_name=safe)
+
+    @app.get("/api/jobs/<job_id>/download-zip")
+    def api_download_zip(job_id: str):
+        jdir = jobs_dir / job_id
+        if not jdir.is_dir():
+            return jsonify({"error": "找不到任務檔案"}), 404
+        docx_files = sorted(jdir.glob("*.docx"))
+        if not docx_files:
+            return jsonify({"error": "此任務沒有可下載的 Word 檔"}), 404
+        zip_path = jdir / f"Form3_Routine_{job_id}.zip"
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for f in docx_files:
+                zf.write(f, arcname=f.name)
+        return send_file(zip_path, as_attachment=True, download_name=zip_path.name)
+
+    return app
+
+
+if __name__ == "__main__":
+    host = os.environ.get("HOST", "127.0.0.1")
+    port = int(os.environ.get("PORT", "8768"))
+    app = create_app()
+    try:
+        from waitress import serve
+
+        print(f"Form 3 Routine Report server running on http://{host}:{port}/")
+        serve(app, host=host, port=port, threads=4)
+    except ImportError:
+        app.run(host=host, port=port, debug=False)

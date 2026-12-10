@@ -1,0 +1,225 @@
+"""End-to-end tests for housing-report-preparation."""
+
+from __future__ import annotations
+
+import shutil
+import time
+import zipfile
+from datetime import date
+from pathlib import Path
+
+import pytest
+from lxml import etree
+
+from data_sources import (
+    load_attendance_for_date,
+    load_referral_and_estates,
+    load_tram_tree_data,
+    parse_attendance_cell,
+    scan_photo_folder,
+)
+from docx_builder import (
+    NS,
+    build_form3_docx,
+    build_output_filename,
+    inspect_existing_docx,
+)
+from pdf_plan import extract_location_plans
+from web_app import create_app
+
+INSPECT_DIR = Path("/tmp/form3_inspect")
+HAS_REAL_DATA = (INSPECT_DIR / "ALL_attendance_GA.xlsx").is_file()
+
+
+def test_parse_attendance_cell():
+    it1 = parse_attendance_cell("CSWE-T0061 修")
+    assert it1 is not None and it1.tree_id == "CSWE-T0061" and it1.is_pure_pruning is True
+
+    it2 = parse_attendance_cell("SMP-A0298 斬")
+    assert it2 is not None and it2.is_pure_pruning is False
+
+    it3 = parse_attendance_cell("CO-T0089 噴藥,拉帆布")
+    assert it3 is not None and it3.is_pure_pruning is False
+
+    it4 = parse_attendance_cell("HMT-T1524 修+噴藥")
+    assert it4 is not None and it4.is_pure_pruning is False
+
+    it5 = parse_attendance_cell("LKK-T0181(樹牌不見了) 修")
+    assert it5 is not None and it5.tree_id == "LKK-T0181" and it5.is_pure_pruning is True
+    assert "樹牌不見了" in it5.note
+
+    it6 = parse_attendance_cell("沒有樹牌T0062旁 修")
+    assert it6 is not None and it6.is_pure_pruning is False and it6.has_no_tag is True
+
+
+def test_photo_folder_crosscheck_with_staff_initial_and_ks(tmp_path: Path):
+    # Simulate \\diskstation\Photo\Tree Maintenance\GA\2026-10月\20261027\油塘邨 R\YAT-T0604 修 KS0057
+    est_dir = tmp_path / "2026-10月" / "20261027" / "油塘邨 R"
+    (est_dir / "YAT-T0604 修 KS0057").mkdir(parents=True)
+    (est_dir / "YAT-T0610 修").mkdir(parents=True)
+    (est_dir / "YAT-T0612 修").mkdir(parents=True)
+
+    res = scan_photo_folder(
+        photo_root=tmp_path,
+        target_date=date(2026, 10, 27),
+        estate_chinese="油塘邨",
+        attendance_routine_ids=["YAT-T0610", "YAT-T0611"],
+    )
+    assert res.estate_folder_found is True
+    assert res.staff_done_mark == "R"
+    assert res.photo_ks_refs == {"YAT-T0604": "KS0057"}
+    assert res.missing_in_photos == ["YAT-T0611"]
+    assert res.extra_in_photos == ["YAT-T0612"]
+
+
+@pytest.mark.skipif(not HAS_REAL_DATA, reason="Real Drive samples not present in /tmp/form3_inspect")
+def test_real_cswe_co_hahq_end_to_end(tmp_path: Path):
+    # 1. Load Referral SummaryTable & Estate map
+    refs, registry = load_referral_and_estates(INSPECT_DIR / "referral_20261203.xlsx")
+    assert len(refs) > 50
+    cswe_info = registry.lookup("Cheung Sha Wan Estate")
+    assert cswe_info is not None and cswe_info.prefix == "CSWE" and cswe_info.chinese_name == "長沙灣邨"
+
+    # 2. Load Attendance for 2026-10-05
+    att = load_attendance_for_date(INSPECT_DIR / "ALL_attendance_GA.xlsx", date(2026, 10, 5))
+    assert "Cheung Sha Wan Estate" in att
+    cswe_ids = [it.tree_id for it in att["Cheung Sha Wan Estate"] if it.is_pure_pruning]
+    assert "CSWE-T0061" in cswe_ids and "CSWE-T0155" in cswe_ids
+
+    # 3. Load TRAM Excel & PDF for CSWE, CO, HAHQ
+    cswe_tram = load_tram_tree_data(INSPECT_DIR / "tram" / "CSWE")
+    assert cswe_tram["CSWE-T0061"]["dbh"] != ""
+    assert "Bischofia" in cswe_tram["CSWE-T0061"]["species"]
+
+    cswe_plans = extract_location_plans(
+        sorted((INSPECT_DIR / "tram" / "CSWE").glob("*.pdf")),
+        ["CSWE-T0061", "CSWE-T0062", "CSWE-T0070", "CSWE-T0144", "CSWE-T0155"],
+    )
+    assert len(cswe_plans.crops) >= 1
+    assert cswe_plans.missing_trees == []
+
+    # Test HAHQ zero-padding normalization (HAHQ-T0014 in Excel vs HAHQ-T014 in PDF)
+    hahq_plans = extract_location_plans(
+        sorted((INSPECT_DIR / "tram" / "HAHQ").glob("*.pdf")),
+        ["HAHQ-T0014", "HAHQ-T0015", "HAHQ-T0019"],
+    )
+    assert len(hahq_plans.crops) >= 1
+    assert hahq_plans.missing_trees == []
+
+    # Test CO multi-PDF selection
+    co_plans = extract_location_plans(
+        sorted((INSPECT_DIR / "tram" / "CO").glob("*.pdf")),
+        ["CO-T0055", "CO-T0120", "CO-T0177"],
+    )
+    assert len(co_plans.crops) >= 1
+    assert co_plans.missing_trees == []
+
+    # 4. Build Form 3 Word doc for CSWE and verify XML structure & overwrite protection
+    tpl = Path(__file__).resolve().parent.parent / "templates_docx" / "TSC_Form_03_Blank_Template.docx"
+    out_dir = tmp_path / "out"
+    out_name = build_output_filename("Cheung Sha Wan Estate", date(2026, 10, 5))
+    assert out_name == "TSC_Form 03 Cheung Sha Wan Estate 20261005.docx"
+    out_path = out_dir / out_name
+
+    trees = [cswe_tram[t] for t in ["CSWE-T0061", "CSWE-T0062", "CSWE-T0070", "CSWE-T0144", "CSWE-T0155"]]
+    build_form3_docx(
+        template_path=tpl,
+        output_path=out_path,
+        estate_english="Cheung Sha Wan Estate",
+        work_date=date(2026, 10, 5),
+        trees=trees,
+        plan_crops=cswe_plans.crops,
+    )
+    assert out_path.is_file()
+
+    with zipfile.ZipFile(out_path) as z:
+        doc = etree.fromstring(z.read("word/document.xml"))
+        # No leftover xx/xx/2026 anywhere
+        all_text = "".join(doc.xpath(".//w:t/text()", namespaces=NS))
+        assert "xx/xx/2026" not in all_text
+        assert "Cheung Sha Wan Estate/EMO" in all_text
+        assert "05/10/2026" in all_text
+        # All wp:docPr IDs must be globally unique
+        ids = [el.attrib["id"] for el in doc.xpath(".//wp:docPr", namespaces=NS)]
+        assert len(ids) == len(set(ids))
+        # Summary table has 1 header + 5 tree rows; Sign/Mitigation blank
+        tbls = doc.xpath("//w:body/w:tbl", namespaces=NS)
+        assert len(tbls[1].xpath("w:tr", namespaces=NS)) == 6
+        # Location Plan has >=1 inline image and 5 native red arrows
+        assert len(tbls[2].xpath(".//a:blip", namespaces=NS)) >= 1
+        assert len(tbls[2].xpath(".//wps:wsp", namespaces=NS)) == 5
+        # Photos table has 3 header + 5 tree rows
+        assert len(tbls[3].xpath("w:tr", namespaces=NS)) == 8
+
+    # 5. Overwrite protection checks
+    assert inspect_existing_docx(out_dir, out_name).status == "draft"
+    # Copy real Finished CSWE (which has photos & symptoms) -> must be detected as "edited"
+    finished_cswe = INSPECT_DIR / "finished" / "cheung_sha_wan_finished.docx"
+    if finished_cswe.is_file():
+        shutil.copy2(finished_cswe, out_path)
+        st = inspect_existing_docx(out_dir, out_name)
+        assert st.status == "edited"
+        assert st.has_photos is True
+        assert st.has_manual_text is True
+
+
+@pytest.mark.skipif(not HAS_REAL_DATA, reason="Real Drive samples not present in /tmp/form3_inspect")
+def test_flask_web_app_api(tmp_path: Path):
+    app = create_app(data_dir=tmp_path / "data")
+    client = app.test_client()
+
+    # Health check
+    r = client.get("/health")
+    assert r.status_code == 200
+    assert r.get_json()["status"] == "ok"
+
+    # Save settings pointing to real Drive samples
+    out_dir = tmp_path / "server_out"
+    out_dir.mkdir()
+    r = client.post(
+        "/api/settings",
+        json={
+            "attendance_path": str(INSPECT_DIR / "ALL_attendance_GA.xlsx"),
+            "referral_path": str(INSPECT_DIR / "referral_20261203.xlsx"),
+            "tram_root": str(INSPECT_DIR / "tram"),
+            "photo_root": "",
+            "output_dir": str(out_dir),
+        },
+    )
+    assert r.status_code == 200
+
+    # Inspect 2026-10-05
+    r = client.get("/api/inspect?date=2026-10-05")
+    assert r.status_code == 200
+    data = r.get_json()
+    cswe = next(e for e in data["estates"] if e["estate_prefix"] == "CSWE")
+    assert cswe["routine_count"] >= 5
+    assert cswe["existing_file"]["status"] == "new"
+
+    # Generate CSWE
+    r = client.post(
+        "/api/generate",
+        json={
+            "date": "2026-10-05",
+            "save_to_server": True,
+            "estates": [
+                {
+                    "estate_english": cswe["estate_english"],
+                    "estate_prefix": "CSWE",
+                    "tree_ids": ["CSWE-T0061", "CSWE-T0062", "CSWE-T0070", "CSWE-T0144", "CSWE-T0155"],
+                    "save_mode": "normal",
+                }
+            ],
+        },
+    )
+    assert r.status_code == 200
+    job_id = r.get_json()["job_id"]
+
+    for _ in range(30):
+        jr = client.get(f"/api/jobs/{job_id}").get_json()
+        if jr["status"] in ("done", "error"):
+            break
+        time.sleep(0.2)
+    assert jr["status"] == "done"
+    assert jr["results"][0]["status"] == "success"
+    assert (out_dir / "TSC_Form 03 Cheung Sha Wan Estate 20261005.docx").is_file()

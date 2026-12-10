@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Form 3 Routine Report 生成器</title>
+  <link rel="stylesheet" href="./static/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <a href="/" class="btn-back">← 返回統籌頁</a>
+      <h1>Form 3 Routine Report 準備工具 <span class="ver-badge">{{ version }}</span></h1>
+    </div>
+    <div class="topbar-right">
+      <span class="user-pill">使用者：<strong>{{ username }}</strong>（{{ role }}）</span>
+      {% if role == 'admin' %}
+      <button id="btnToggleSettings" class="btn btn-outline">內網路徑設定</button>
+      {% endif %}
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Admin Settings Panel (collapsible) -->
+    <section id="settingsPanel" class="card hidden">
+      <h2>內網 Server 資料來源路徑設定（管理員）</h2>
+      <p class="hint">可填入資料夾路徑（自動抓取最新日期 Excel，不鎖檔）或直接填入檔案路徑。</p>
+      <div class="form-grid">
+        <label>
+          <span>每日工作 Excel（ALL attendance GA.xlsx 或所在資料夾）</span>
+          <input type="text" id="cfgAttendance" placeholder="例如：\\diskstation\Tree\ALL attendance GA.xlsx" />
+        </label>
+        <label>
+          <span>Referral SummaryTable（所在資料夾或檔案路徑）</span>
+          <input type="text" id="cfgReferral" placeholder="例如：\\diskstation\Tree\Referral\" />
+        </label>
+        <label>
+          <span>TRAM 根目錄（內含 CO、CSWE、HAHQ 等屋邨資料夾）</span>
+          <input type="text" id="cfgTram" placeholder="例如：\\diskstation\Tree\TRAM" />
+        </label>
+        <label>
+          <span>樹木相片根目錄（選用，用於交叉核對與完成標記檢查）</span>
+          <input type="text" id="cfgPhoto" placeholder="例如：\\diskstation\Photo\Tree Maintenance\GA" />
+        </label>
+        <label class="full-width">
+          <span>Form 3 Word 輸出資料夾（單一資料夾模式：自動檢測已編輯／已貼相片並強制保護不覆蓋）</span>
+          <input type="text" id="cfgOutput" placeholder="例如：\\diskstation\Tree\Form 3-Routine Completion Report" />
+        </label>
+      </div>
+      <div class="actions-row">
+        <button id="btnSaveSettings" class="btn btn-primary">儲存設定並重新檢查</button>
+        <span id="settingsMsg" class="status-text"></span>
+      </div>
+    </section>
+
+    <!-- Data Sources Status Bar -->
+    <section class="card status-card">
+      <div class="source-pills" id="sourcePills">
+        <span class="pill">載入資料來源狀態中…</span>
+      </div>
+    </section>
+
+    <!-- Date Selector -->
+    <section class="card">
+      <div class="date-bar">
+        <div class="date-group">
+          <label for="workDate"><strong>選擇工作日期：</strong></label>
+          <input type="date" id="workDate" />
+          <select id="recentDatesSelect">
+            <option value="">— 快速選擇最近工作日期 —</option>
+          </select>
+          <button id="btnInspect" class="btn btn-primary">讀取當日屋邨與樹木</button>
+        </div>
+        <div class="date-group">
+          <label class="checkbox-inline">
+            <input type="checkbox" id="chkSaveToServer" checked />
+            <span>同步儲存到內網輸出資料夾（受內容防覆蓋保護）</span>
+          </label>
+          <button id="btnGenerate" class="btn btn-success" disabled>批次生成已勾選的 Form 3</button>
+        </div>
+      </div>
+      <div id="inspectAlert" class="alert hidden"></div>
+    </section>
+
+    <!-- Generation Job Result Banner -->
+    <section id="jobPanel" class="card hidden">
+      <div class="job-header">
+        <h2>生成結果</h2>
+        <a id="btnDownloadZip" class="btn btn-primary hidden" href="#">打包下載全部 (.zip)</a>
+      </div>
+      <div id="jobContent"></div>
+    </section>
+
+    <!-- Estates & Trees Review List -->
+    <section id="estatesContainer" class="estates-list"></section>
+  </main>
+
+  <script src="./static/app.js"></script>
+</body>
+</html>

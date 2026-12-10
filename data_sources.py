@@ -1,0 +1,692 @@
+"""Data loaders for Housing Report Preparation (Form 3 Routine Completion).
+
+Reads:
+1. Referral SummaryTable (*.xlsx): '總' sheet + 'KE, KWS 分佈' estate mapping.
+2. Daily Attendance Excel (ALL attendance GA.xlsx): monthly sheets with
+   date, estate, and per-tree mitigation annotations.
+3. TRAM Tree Data Excel (TRAM/<PREFIX>/export_report_*.xlsx): species,
+   Aggregated DBH (mm), Height (m), Crown Spread (m).
+4. Photo folder cross-check:
+   <photo_root>/<YYYY-MM月>/<YYYYMMDD>/<中文邨名[ 簡寫]>/<TreeID 工項[ KSxxxx]>
+
+All Excel reads copy the source workbook to a temporary file first so network
+files on a shared server/NAS are never locked while colleagues are editing.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import tempfile
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import openpyxl
+
+TREE_ID_RE = re.compile(r"\b([A-Z]{2,6}-[A-Z]\d{3,5})\b", re.IGNORECASE)
+KS_REF_RE = re.compile(r"\b(KS\d{3,6})\b", re.IGNORECASE)
+DATE_IN_NAME_RE = re.compile(r"(20\d{6})")
+
+# Mitigation keywords that disqualify a tree from being a Routine (pure 修) case
+NON_PRUNING_KEYWORDS = (
+    "斬",
+    "起樹頭",
+    "批平",
+    "噴藥",
+    "除蟲",
+    "扶樹",
+    "扶正",
+    "扶",
+    "填泥",
+    "拆威也",
+    "拉帆布",
+    "包膠紙",
+    "皺紋膠紙",
+    "移除",
+    "removal",
+    "pesticide",
+    "staking",
+    "stump",
+)
+
+
+def _norm_key(text: str) -> str:
+    """Normalize estate/tree names for fuzzy matching."""
+    s = (text or "").strip().lower()
+    s = re.sub(r"\(.*?\)", "", s)
+    s = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", s)
+    return s
+
+
+def normalize_tree_id(raw: str) -> str:
+    """Return canonical uppercase Tree ID like 'CSWE-T0061'."""
+    s = (raw or "").strip().upper()
+    s = re.sub(r"\s+", "", s)
+    return s
+
+
+def _parse_excel_date(val: Any) -> date | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    if isinstance(val, (int, float)):
+        if 30000 <= val <= 80000:
+            return date(1899, 12, 30) + timedelta(days=int(val))
+        return None
+    s = str(val).strip()
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%Y%m%d", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _format_number(val: Any) -> str:
+    if val is None or val == "":
+        return ""
+    if isinstance(val, (int, float)):
+        if float(val).is_integer():
+            return str(int(val))
+        return f"{float(val):.2f}".rstrip("0").rstrip(".")
+    s = str(val).strip()
+    try:
+        f = float(s)
+        if f.is_integer():
+            return str(int(f))
+        return f"{f:.2f}".rstrip("0").rstrip(".")
+    except ValueError:
+        return s
+
+
+def find_latest_excel(path_or_dir: str | Path, keyword: str = "") -> Path | None:
+    """Resolve either a direct .xlsx path or the latest matching .xlsx in a directory."""
+    if not path_or_dir:
+        return None
+    p = Path(path_or_dir)
+    if p.is_file() and p.suffix.lower() in (".xlsx", ".xlsm"):
+        return p
+    if not p.is_dir():
+        return None
+
+    kw = keyword.lower().strip()
+    candidates: list[Path] = []
+    for child in p.iterdir():
+        if not child.is_file():
+            continue
+        if child.name.startswith("~$"):
+            continue
+        if child.suffix.lower() not in (".xlsx", ".xlsm"):
+            continue
+        if kw and kw not in child.name.lower():
+            continue
+        candidates.append(child)
+
+    if not candidates:
+        return None
+
+    def sort_key(f: Path) -> tuple[int, float]:
+        m = DATE_IN_NAME_RE.search(f.name)
+        date_num = int(m.group(1)) if m else 0
+        try:
+            mtime = f.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        return (date_num, mtime)
+
+    candidates.sort(key=sort_key, reverse=True)
+    return candidates[0]
+
+
+def _load_workbook_readonly_copy(xlsx_path: Path):
+    """Copy workbook to a temp file and open read-only so shared files are never locked."""
+    fd, tmp_name = tempfile.mkstemp(suffix=xlsx_path.suffix, prefix="f3_xlsx_")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        shutil.copy2(xlsx_path, tmp_path)
+        wb = openpyxl.load_workbook(tmp_path, data_only=True, read_only=True)
+        return wb, tmp_path
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+@dataclass
+class EstateInfo:
+    english_name: str
+    chinese_name: str
+    prefix: str
+    region: str = ""
+    pic: str = ""
+
+
+@dataclass
+class ReferralRecord:
+    item_no: str
+    date_of_referral: str
+    estate: str
+    case_no: str
+    tree_no: str
+    recommendation: str = ""
+    actual_inspection_date: str = ""
+    approval_date: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "item_no": self.item_no,
+            "date_of_referral": self.date_of_referral,
+            "estate": self.estate,
+            "case_no": self.case_no,
+            "tree_no": self.tree_no,
+            "recommendation": self.recommendation,
+            "actual_inspection_date": self.actual_inspection_date,
+            "approval_date": self.approval_date,
+        }
+
+
+@dataclass
+class AttendanceTreeItem:
+    tree_id: str
+    raw_text: str
+    is_pure_pruning: bool
+    non_routine_reason: str = ""
+    note: str = ""
+    has_no_tag: bool = False
+
+
+@dataclass
+class PhotoCheckResult:
+    estate_folder_found: bool = False
+    estate_folder_name: str = ""
+    staff_done_mark: str = ""
+    photo_trees: list[str] = field(default_factory=list)
+    photo_ks_refs: dict[str, str] = field(default_factory=dict)
+    missing_in_photos: list[str] = field(default_factory=list)
+    extra_in_photos: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "estate_folder_found": self.estate_folder_found,
+            "estate_folder_name": self.estate_folder_name,
+            "staff_done_mark": self.staff_done_mark,
+            "photo_trees": self.photo_trees,
+            "photo_ks_refs": self.photo_ks_refs,
+            "missing_in_photos": self.missing_in_photos,
+            "extra_in_photos": self.extra_in_photos,
+        }
+
+
+class EstateRegistry:
+    """Lookup table mapping English name, Chinese name, and Tree ID prefix."""
+
+    def __init__(self, items: list[EstateInfo] | None = None):
+        self.items: list[EstateInfo] = items or []
+        self._by_prefix: dict[str, EstateInfo] = {}
+        self._by_eng: dict[str, EstateInfo] = {}
+        self._by_chi: dict[str, EstateInfo] = {}
+        for item in self.items:
+            if item.prefix:
+                self._by_prefix[item.prefix.upper()] = item
+            if item.english_name:
+                self._by_eng[_norm_key(item.english_name)] = item
+            if item.chinese_name:
+                self._by_chi[_norm_key(item.chinese_name)] = item
+
+    def lookup(self, estate_name: str = "", tree_id: str = "") -> EstateInfo | None:
+        if estate_name:
+            k = _norm_key(estate_name)
+            if k in self._by_eng:
+                return self._by_eng[k]
+            if k in self._by_chi:
+                return self._by_chi[k]
+            # Partial match fallback (e.g. "Housing Authority Headquarters" vs "Headquarter")
+            for ek, info in self._by_eng.items():
+                if ek and k and (ek in k or k in ek):
+                    return info
+        if tree_id and "-" in tree_id:
+            prefix = tree_id.split("-", 1)[0].strip().upper()
+            if prefix in self._by_prefix:
+                return self._by_prefix[prefix]
+        return None
+
+
+def load_referral_and_estates(
+    xlsx_path: Path,
+) -> tuple[dict[str, list[ReferralRecord]], EstateRegistry]:
+    """Load Referral SummaryTable ('總' sheet) and estate map ('KE, KWS 分佈')."""
+    wb, tmp_path = _load_workbook_readonly_copy(xlsx_path)
+    referrals_by_tree: dict[str, list[ReferralRecord]] = {}
+    estates: list[EstateInfo] = []
+
+    try:
+        # 1. Load '總' sheet (or first sheet)
+        ref_sheet_name = "總" if "總" in wb.sheetnames else wb.sheetnames[0]
+        ws = wb[ref_sheet_name]
+        header_idx: dict[str, int] = {}
+        for row in ws.iter_rows(values_only=True):
+            row_strs = [str(c).strip() if c is not None else "" for c in row]
+            if not header_idx:
+                joined = " ".join(row_strs).lower()
+                if "tree no" in joined and ("case no" in joined or "estate" in joined):
+                    for idx, val in enumerate(row_strs):
+                        vl = val.lower().replace("\n", " ")
+                        if "item" in vl:
+                            header_idx["item"] = idx
+                        elif "date of referral" in vl:
+                            header_idx["date_of_referral"] = idx
+                        elif vl == "estate" or "estate" in vl:
+                            header_idx.setdefault("estate", idx)
+                        elif "case no" in vl:
+                            header_idx["case_no"] = idx
+                        elif "tree no" in vl:
+                            header_idx["tree_no"] = idx
+                        elif "recommendation" in vl:
+                            header_idx["recommendation"] = idx
+                        elif "actual" in vl and "inspection" in vl:
+                            header_idx["actual_inspection_date"] = idx
+                        elif "approval date" in vl:
+                            header_idx["approval_date"] = idx
+                continue
+
+            t_idx = header_idx.get("tree_no")
+            if t_idx is None or t_idx >= len(row):
+                continue
+            raw_tree = row[t_idx]
+            if not raw_tree:
+                continue
+
+            def _cell_str(key: str) -> str:
+                i = header_idx.get(key)
+                if i is None or i >= len(row) or row[i] is None:
+                    return ""
+                return str(row[i]).strip()
+
+            def _cell_date(key: str) -> str:
+                i = header_idx.get(key)
+                if i is None or i >= len(row) or row[i] is None:
+                    return ""
+                d = _parse_excel_date(row[i])
+                return d.strftime("%d/%m/%Y") if d else str(row[i]).strip()
+
+            # A cell may contain one or multiple Tree IDs
+            found_ids = TREE_ID_RE.findall(str(raw_tree))
+            if not found_ids:
+                cleaned = normalize_tree_id(str(raw_tree))
+                if cleaned:
+                    found_ids = [cleaned]
+
+            for tid in found_ids:
+                tid_norm = normalize_tree_id(tid)
+                rec = ReferralRecord(
+                    item_no=_cell_str("item"),
+                    date_of_referral=_cell_date("date_of_referral"),
+                    estate=_cell_str("estate"),
+                    case_no=_cell_str("case_no"),
+                    tree_no=tid_norm,
+                    recommendation=_cell_str("recommendation"),
+                    actual_inspection_date=_cell_date("actual_inspection_date"),
+                    approval_date=_cell_str("approval_date"),
+                )
+                referrals_by_tree.setdefault(tid_norm, []).append(rec)
+
+        # 2. Load 'KE, KWS 分佈' sheet if present
+        est_sheet = next((s for s in wb.sheetnames if "分佈" in s or "distribution" in s.lower()), None)
+        if est_sheet:
+            ws_e = wb[est_sheet]
+            for row in ws_e.iter_rows(values_only=True):
+                if len(row) < 4:
+                    continue
+                eng = str(row[1]).strip() if row[1] is not None else ""
+                chi = str(row[2]).strip() if row[2] is not None else ""
+                prefix = str(row[3]).strip().upper() if row[3] is not None else ""
+                region = str(row[4]).strip() if len(row) > 4 and row[4] is not None else ""
+                pic = str(row[5]).strip() if len(row) > 5 and row[5] is not None else ""
+                if not eng or not prefix or eng.lower() in ("estate", "english name"):
+                    continue
+                if not re.match(r"^[A-Z0-9]{1,8}$", prefix):
+                    continue
+                estates.append(
+                    EstateInfo(
+                        english_name=eng,
+                        chinese_name=chi,
+                        prefix=prefix,
+                        region=region,
+                        pic=pic,
+                    )
+                )
+    finally:
+        wb.close()
+        tmp_path.unlink(missing_ok=True)
+
+    return referrals_by_tree, EstateRegistry(estates)
+
+
+def parse_attendance_cell(raw_text: str) -> AttendanceTreeItem | None:
+    """Parse a single tree cell from ALL attendance GA.xlsx."""
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+
+    m = TREE_ID_RE.search(text)
+    if not m:
+        # Handle '沒有樹牌...' or similar untagged entries
+        if any(kw in text for kw in ("無樹牌", "沒有樹牌", "冇樹牌", "旁")):
+            return AttendanceTreeItem(
+                tree_id="",
+                raw_text=text,
+                is_pure_pruning=False,
+                non_routine_reason="無樹牌／需人工確認",
+                note=text,
+                has_no_tag=True,
+            )
+        return None
+
+    tree_id = normalize_tree_id(m.group(1))
+    # Remove the tree ID from text to inspect the mitigation & notes
+    rest = text[m.end() :].strip()
+    prefix_part = text[: m.start()].strip()
+
+    # Extract parenthetical notes like (樹牌不見了) or (冇Attendance)
+    notes = re.findall(r"[（(]([^）)]+)[）)]", text)
+    note_str = "；".join(n.strip() for n in notes if n.strip())
+    rest_clean = re.sub(r"[（(][^）)]+[）)]", " ", rest).strip()
+
+    # Check for untagged markers outside parentheses
+    if any(kw in (prefix_part + " " + rest_clean) for kw in ("無樹牌", "沒有樹牌", "冇樹牌", "旁")):
+        return AttendanceTreeItem(
+            tree_id=tree_id,
+            raw_text=text,
+            is_pure_pruning=False,
+            non_routine_reason="無樹牌／旁樹需人工確認",
+            note=note_str or text,
+            has_no_tag=True,
+        )
+
+    # Check if any non-pruning keyword appears
+    low = (rest_clean + " " + note_str).lower()
+    for kw in NON_PRUNING_KEYWORDS:
+        if kw in low:
+            return AttendanceTreeItem(
+                tree_id=tree_id,
+                raw_text=text,
+                is_pure_pruning=False,
+                non_routine_reason=f"非純修剪工項（{rest_clean or kw}）",
+                note=note_str,
+            )
+
+    # Pure pruning check: must contain '修' (or 'prun')
+    if "修" in rest_clean or "prun" in rest_clean.lower():
+        # Ensure there is no '+' combining another action
+        if "+" in rest_clean or "＋" in rest_clean:
+            return AttendanceTreeItem(
+                tree_id=tree_id,
+                raw_text=text,
+                is_pure_pruning=False,
+                non_routine_reason=f"複合工項（{rest_clean}）",
+                note=note_str,
+            )
+        return AttendanceTreeItem(
+            tree_id=tree_id,
+            raw_text=text,
+            is_pure_pruning=True,
+            note=note_str,
+        )
+
+    # If no mitigation keyword at all (older sheets sometimes omit '修', newer 2026 sheets always write it)
+    if not rest_clean:
+        return AttendanceTreeItem(
+            tree_id=tree_id,
+            raw_text=text,
+            is_pure_pruning=False,
+            non_routine_reason="未標註工項（未見「修」）",
+            note=note_str,
+        )
+
+    return AttendanceTreeItem(
+        tree_id=tree_id,
+        raw_text=text,
+        is_pure_pruning=False,
+        non_routine_reason=f"非純修剪工項（{rest_clean}）",
+        note=note_str,
+    )
+
+
+def load_attendance_for_date(
+    xlsx_path: Path,
+    target_date: date,
+) -> dict[str, list[AttendanceTreeItem]]:
+    """Return {estate_name: [AttendanceTreeItem, ...]} for a specific date."""
+    wb, tmp_path = _load_workbook_readonly_copy(xlsx_path)
+    results: dict[str, list[AttendanceTreeItem]] = {}
+
+    try:
+        # Prioritize sheets matching target month/year, e.g., '10-2026GA'
+        mm = f"{target_date.month:02d}"
+        yyyy = str(target_date.year)
+        preferred = [
+            s for s in wb.sheetnames if f"{mm}-{yyyy}" in s or f"{target_date.month}-{yyyy}" in s
+        ]
+        sheets_to_check = preferred if preferred else list(reversed(wb.sheetnames[-6:]))
+
+        for sname in sheets_to_check:
+            ws = wb[sname]
+            cur_date: date | None = None
+            cur_estate: str = ""
+            for row in ws.iter_rows(values_only=True):
+                if not row:
+                    continue
+                col_a = row[0] if len(row) > 0 else None
+                col_b = row[1] if len(row) > 1 else None
+
+                parsed_a = _parse_excel_date(col_a)
+                if parsed_a is not None:
+                    cur_date = parsed_a
+                    cur_estate = str(col_b).strip() if col_b is not None else ""
+                elif col_b is not None and str(col_b).strip():
+                    # New estate on the same date?
+                    b_str = str(col_b).strip()
+                    if b_str.lower() != "location":
+                        cur_estate = b_str
+
+                if cur_date != target_date or not cur_estate:
+                    continue
+
+                for cell in row[2:]:
+                    if cell is None:
+                        continue
+                    item = parse_attendance_cell(str(cell))
+                    if item is not None:
+                        results.setdefault(cur_estate, []).append(item)
+    finally:
+        wb.close()
+        tmp_path.unlink(missing_ok=True)
+
+    return results
+
+
+def list_recent_attendance_dates(xlsx_path: Path, limit: int = 45) -> list[str]:
+    """Return recent dates (YYYY-MM-DD, newest first) present in ALL attendance GA.xlsx."""
+    wb, tmp_path = _load_workbook_readonly_copy(xlsx_path)
+    dates_set: set[date] = set()
+    try:
+        for sname in wb.sheetnames[-4:]:
+            ws = wb[sname]
+            for row in ws.iter_rows(max_col=1, values_only=True):
+                if not row:
+                    continue
+                d = _parse_excel_date(row[0])
+                if d is not None:
+                    dates_set.add(d)
+    finally:
+        wb.close()
+        tmp_path.unlink(missing_ok=True)
+    return [d.strftime("%Y-%m-%d") for d in sorted(dates_set, reverse=True)[:limit]]
+
+
+def find_tram_estate_dir(tram_root: Path, estate_prefix: str) -> Path | None:
+    if not tram_root or not tram_root.is_dir() or not estate_prefix:
+        return None
+    target = estate_prefix.strip().upper()
+    for child in tram_root.iterdir():
+        if child.is_dir() and child.name.strip().upper() == target:
+            return child
+    return None
+
+
+def load_tram_tree_data(tram_estate_dir: Path) -> dict[str, dict[str, str]]:
+    """Load export_report_*.xlsx from a TRAM estate directory.
+
+    Uses Aggregated DBH (mm) as DBH (falling back to DBH1 (mm) if empty).
+    """
+    xlsx_path = find_latest_excel(tram_estate_dir, keyword="export_report") or find_latest_excel(
+        tram_estate_dir
+    )
+    if not xlsx_path:
+        return {}
+
+    wb, tmp_path = _load_workbook_readonly_copy(xlsx_path)
+    trees: dict[str, dict[str, str]] = {}
+    try:
+        ws = wb[wb.sheetnames[0]]
+        col_map: dict[str, int] = {}
+        for row in ws.iter_rows(values_only=True):
+            row_strs = [str(c).strip() if c is not None else "" for c in row]
+            if not col_map:
+                joined = " ".join(row_strs).lower()
+                if "tree no" in joined and "tree species" in joined:
+                    for idx, val in enumerate(row_strs):
+                        vl = val.lower()
+                        if vl == "tree no" or "tree no" in vl:
+                            col_map.setdefault("tree_no", idx)
+                        elif "tree species" in vl:
+                            col_map["species"] = idx
+                        elif "height" in vl:
+                            col_map["height"] = idx
+                        elif "crown spread" in vl:
+                            col_map["crown_spread"] = idx
+                        elif "aggregated dbh" in vl:
+                            col_map["agg_dbh"] = idx
+                        elif "dbh1" in vl:
+                            col_map["dbh1"] = idx
+                continue
+
+            t_idx = col_map.get("tree_no")
+            if t_idx is None or t_idx >= len(row) or not row[t_idx]:
+                continue
+            tid = normalize_tree_id(str(row[t_idx]))
+            if not tid:
+                continue
+
+            def _get(key: str) -> Any:
+                i = col_map.get(key)
+                if i is None or i >= len(row):
+                    return None
+                return row[i]
+
+            agg_dbh = _format_number(_get("agg_dbh"))
+            dbh1 = _format_number(_get("dbh1"))
+            dbh = agg_dbh if agg_dbh and agg_dbh != "0" else dbh1
+
+            trees[tid] = {
+                "tree_id": tid,
+                "species": str(_get("species") or "").strip(),
+                "dbh": dbh,
+                "height": _format_number(_get("height")),
+                "crown_spread": _format_number(_get("crown_spread")),
+            }
+    finally:
+        wb.close()
+        tmp_path.unlink(missing_ok=True)
+
+    return trees
+
+
+def scan_photo_folder(
+    photo_root: Path | None,
+    target_date: date,
+    estate_chinese: str,
+    attendance_routine_ids: list[str],
+) -> PhotoCheckResult:
+    """Cross-check photo folder:
+    <photo_root>/<YYYY-MM月>/<YYYYMMDD>/<中文邨名[ 簡寫]>/<TreeID 修[ KSxxxx]>
+    """
+    res = PhotoCheckResult()
+    if not photo_root or not photo_root.is_dir() or not estate_chinese:
+        return res
+
+    month_candidates = [
+        f"{target_date.year}-{target_date.month:02d}月",
+        f"{target_date.year}-{target_date.month}月",
+    ]
+    day_str = target_date.strftime("%Y%m%d")
+
+    day_dir: Path | None = None
+    for mdir_name in month_candidates:
+        cand = photo_root / mdir_name / day_str
+        if cand.is_dir():
+            day_dir = cand
+            break
+    if day_dir is None:
+        # Fallback: direct <photo_root>/<YYYYMMDD>
+        cand = photo_root / day_str
+        if cand.is_dir():
+            day_dir = cand
+    if day_dir is None:
+        return res
+
+    # Find matching estate folder (strip trailing staff initial like '油塘邨 R')
+    target_chi = estate_chinese.strip()
+    matched_estate_dir: Path | None = None
+    staff_mark = ""
+    for child in day_dir.iterdir():
+        if not child.is_dir():
+            continue
+        cname = child.name.strip()
+        if cname == target_chi:
+            matched_estate_dir = child
+            staff_mark = ""
+            break
+        if cname.startswith(target_chi):
+            suffix = cname[len(target_chi) :].strip()
+            # Trailing staff initial(s) like 'R', 'S', 'KC'
+            if suffix and re.match(r"^[A-Za-z0-9\u4e00-\u9fff]{1,6}$", suffix):
+                matched_estate_dir = child
+                staff_mark = suffix
+                break
+
+    if matched_estate_dir is None:
+        return res
+
+    res.estate_folder_found = True
+    res.estate_folder_name = matched_estate_dir.name
+    res.staff_done_mark = staff_mark
+
+    photo_pruning_non_ks: list[str] = []
+    for sub in sorted(matched_estate_dir.iterdir(), key=lambda p: p.name):
+        if not sub.is_dir():
+            continue
+        sname = sub.name.strip()
+        m_tid = TREE_ID_RE.search(sname)
+        if not m_tid:
+            continue
+        tid = normalize_tree_id(m_tid.group(1))
+        if tid not in res.photo_trees:
+            res.photo_trees.append(tid)
+        m_ks = KS_REF_RE.search(sname)
+        if m_ks:
+            res.photo_ks_refs[tid] = m_ks.group(1).upper()
+        elif "修" in sname and not any(kw in sname.lower() for kw in NON_PRUNING_KEYWORDS):
+            photo_pruning_non_ks.append(tid)
+
+    photo_set = set(res.photo_trees)
+    att_set = set(attendance_routine_ids)
+    res.missing_in_photos = [t for t in attendance_routine_ids if t not in photo_set]
+    res.extra_in_photos = [t for t in photo_pruning_non_ks if t not in att_set]
+    return res
