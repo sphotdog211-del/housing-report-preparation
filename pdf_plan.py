@@ -22,75 +22,150 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import pymupdf
 from PIL import Image, ImageOps
 
 SUFFIX_RE = re.compile(r"(?:^|-)([A-Z])0*(\d+)\b", re.IGNORECASE)
-OCR_WHITELIST_CFG = "--psm 11 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+OCR_WHITELIST_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+OCR_WHITELIST_CFG = f"--psm 11 -c tessedit_char_whitelist={OCR_WHITELIST_CHARS}"
+_WIN_CREATE_NO_WINDOW = 0x08000000
 
 
 def _tesseract_off_path() -> list[Path]:
-    """Windows install locations checked after PATH (mirrors Housing-Report workorder.py)."""
+    """Common Windows install locations checked after env vars and PATH."""
     candidates: list[Path] = []
     seen: set[str] = set()
 
-    def add(root: str) -> None:
-        root = root.strip()
-        if not root:
-            return
-        path = Path(root) / "Tesseract-OCR" / "tesseract.exe"
+    def add_path(path: Path) -> None:
         key = os.path.normcase(os.path.normpath(str(path)))
         if key not in seen:
             seen.add(key)
             candidates.append(path)
 
-    add(os.environ.get("LOCALAPPDATA", ""))
-    add(os.environ.get("ProgramW6432", "") or os.environ.get("ProgramFiles", ""))
-    add(os.environ.get("ProgramFiles", ""))
-    add(os.environ.get("ProgramFiles(x86)", ""))
+    def add_under(root: str, *parts: str) -> None:
+        root = root.strip()
+        if not root:
+            return
+        add_path(Path(root, *parts))
+
+    local_appdata = os.environ.get("LOCALAPPDATA", "")
+    # UB-Mannheim per-user default: %LOCALAPPDATA%\Programs\Tesseract-OCR\tesseract.exe
+    add_under(local_appdata, "Programs", "Tesseract-OCR", "tesseract.exe")
+    add_under(local_appdata, "Tesseract-OCR", "tesseract.exe")
+    # Native 64-bit Program Files, then x86 fallback
+    add_under(os.environ.get("ProgramW6432", "") or os.environ.get("ProgramFiles", ""), "Tesseract-OCR", "tesseract.exe")
+    add_under(os.environ.get("ProgramFiles", ""), "Tesseract-OCR", "tesseract.exe")
+    add_under(os.environ.get("ProgramFiles(x86)", ""), "Tesseract-OCR", "tesseract.exe")
+    if os.name == "nt":
+        add_path(Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe"))
+        add_path(Path(r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"))
+    # Scoop / Chocolatey package managers on Windows
+    add_under(os.environ.get("USERPROFILE", ""), "scoop", "apps", "tesseract", "current", "tesseract.exe")
+    add_under(os.environ.get("ChocolateyInstall", ""), "bin", "tesseract.exe")
     return candidates
 
 
-def _get_tesseract():
-    """Return configured pytesseract module if available, else None."""
-    try:
-        import pytesseract
-    except ImportError:
-        return None
+def _find_tesseract_bin() -> tuple[str | None, bool]:
+    """Return (tesseract_executable_path, is_off_path) if installed, else (None, False)."""
+    for env_key in ("TESSERACT_CMD", "TESSERACT_PATH"):
+        raw = (os.environ.get(env_key) or "").strip().strip('"')
+        if raw and Path(raw).is_file():
+            return str(Path(raw)), True
     cmd = shutil.which("tesseract")
-    off_path = False
-    if not cmd:
-        for cand in _tesseract_off_path():
-            if cand.is_file():
-                cmd = str(cand)
-                off_path = True
-                break
-    if not cmd:
-        return None
-    pytesseract.pytesseract.tesseract_cmd = cmd
-    if off_path:
+    if cmd:
+        return cmd, False
+    for cand in _tesseract_off_path():
+        if cand.is_file():
+            return str(cand), True
+    return None, False
+
+
+def _parse_tesseract_tsv(tsv_text: str) -> dict[str, list[Any]]:
+    """Parse Tesseract TSV output into {text, left, top, width, height} lists."""
+    required = ("text", "left", "top", "width", "height")
+    out: dict[str, list[Any]] = {k: [] for k in required}
+    lines = (tsv_text or "").splitlines()
+    if not lines:
+        return out
+    header = [col.strip() for col in lines[0].split("\t")]
+    col_idx = {name: idx for idx, name in enumerate(header)}
+    if not all(k in col_idx for k in required):
+        return out
+    for line in lines[1:]:
+        parts = line.split("\t")
+        if len(parts) < len(header):
+            parts.extend([""] * (len(header) - len(parts)))
+        try:
+            left = int(float(parts[col_idx["left"]]))
+            top = int(float(parts[col_idx["top"]]))
+            width = int(float(parts[col_idx["width"]]))
+            height = int(float(parts[col_idx["height"]]))
+        except ValueError:
+            continue
+        out["text"].append(parts[col_idx["text"]])
+        out["left"].append(left)
+        out["top"].append(top)
+        out["width"].append(width)
+        out["height"].append(height)
+    return out
+
+
+def _run_tesseract_tsv(img: Image.Image, cmd: str, off_path: bool) -> dict[str, list[Any]]:
+    """Run Tesseract CLI directly in TSV mode (no pytesseract wrapper dependency)."""
+    env = os.environ.copy()
+    if off_path and not (env.get("TESSDATA_PREFIX") and Path(env["TESSDATA_PREFIX"]).is_dir()):
         tessdata = Path(cmd).parent / "tessdata"
         if tessdata.is_dir():
-            os.environ["TESSDATA_PREFIX"] = str(tessdata)
-    return pytesseract
+            env["TESSDATA_PREFIX"] = str(tessdata)
+
+    popen_extra: dict[str, Any] = {}
+    if os.name == "nt":
+        popen_extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", _WIN_CREATE_NO_WINDOW)
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        img.save(tmp_path, format="PNG")
+        proc = subprocess.run(
+            [
+                cmd,
+                str(tmp_path),
+                "stdout",
+                "--psm",
+                "11",
+                "-c",
+                f"tessedit_char_whitelist={OCR_WHITELIST_CHARS}",
+                "tsv",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=60,
+            check=False,
+            **popen_extra,
+        )
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if proc.returncode != 0:
+        return {"text": [], "left": [], "top": [], "width": [], "height": []}
+    return _parse_tesseract_tsv(proc.stdout)
 
 
 def get_ocr_status() -> dict[str, object]:
-    """Return diagnostic status of pytesseract + tesseract binary."""
-    try:
-        import pytesseract  # noqa: F401
-    except ImportError:
-        return {"available": False, "reason": "未安裝 Python 套件 pytesseract"}
-    cmd = shutil.which("tesseract")
-    if not cmd:
-        for cand in _tesseract_off_path():
-            if cand.is_file():
-                cmd = str(cand)
-                break
+    """Return diagnostic status of the Tesseract OCR binary."""
+    cmd, _ = _find_tesseract_bin()
     if not cmd:
         return {"available": False, "reason": "本機尚未安裝 Tesseract OCR 程式（tesseract.exe）"}
     return {"available": True, "path": cmd, "reason": "已就緒"}
@@ -132,8 +207,8 @@ def _extract_page_labels_ocr(pdf_path: Path, page: pymupdf.Page, page_index: int
         except Exception:
             pass
 
-    engine = _get_tesseract()
-    if engine is None:
+    cmd, off_path = _find_tesseract_bin()
+    if cmd is None:
         return []
 
     prect = page.rect
@@ -162,7 +237,7 @@ def _extract_page_labels_ocr(pdf_path: Path, page: pymupdf.Page, page_index: int
             img = ImageOps.autocontrast(img)
 
             try:
-                data = engine.image_to_data(img, config=OCR_WHITELIST_CFG, output_type=engine.Output.DICT)
+                data = _run_tesseract_tsv(img, cmd, off_path)
             except Exception:
                 continue
 

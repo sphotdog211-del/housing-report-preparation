@@ -331,3 +331,94 @@ def test_portal_sso_csrf_and_waitress_3x_compatibility(tmp_path: Path):
     finally:
         srv.close()
 
+
+def test_ocr_discovery_and_tsv_without_pytesseract(tmp_path: Path, monkeypatch):
+    import pdf_plan
+
+    # Simulate UB-Mannheim per-user Windows install under %LOCALAPPDATA%\Programs\Tesseract-OCR
+    local_app = tmp_path / "LocalAppData"
+    fake_exe = local_app / "Programs" / "Tesseract-OCR" / "tesseract.exe"
+    fake_exe.parent.mkdir(parents=True)
+    fake_exe.write_bytes(b"")
+
+    monkeypatch.delenv("TESSERACT_CMD", raising=False)
+    monkeypatch.delenv("TESSERACT_PATH", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app))
+    monkeypatch.setenv("ProgramW6432", "")
+    monkeypatch.setenv("ProgramFiles", "")
+    monkeypatch.setenv("ProgramFiles(x86)", "")
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "empty_user"))
+    monkeypatch.setenv("ChocolateyInstall", "")
+    monkeypatch.setattr(pdf_plan.shutil, "which", lambda _name: None)
+
+    st = pdf_plan.get_ocr_status()
+    assert st["available"] is True
+    assert st["path"] == str(fake_exe)
+    assert st["reason"] == "已就緒"
+
+    # Explicit TESSERACT_CMD overrides off-path search
+    custom_exe = tmp_path / "custom" / "tesseract.exe"
+    custom_exe.parent.mkdir(parents=True)
+    custom_exe.write_bytes(b"")
+    monkeypatch.setenv("TESSERACT_CMD", str(custom_exe))
+    st2 = pdf_plan.get_ocr_status()
+    assert st2["available"] is True
+    assert st2["path"] == str(custom_exe)
+
+    # Missing binary returns clear Chinese diagnostic
+    monkeypatch.delenv("TESSERACT_CMD", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "missing"))
+    st3 = pdf_plan.get_ocr_status()
+    assert st3["available"] is False
+    assert "Tesseract" in str(st3["reason"])
+
+    # Direct TSV parser handles Tesseract stdout without pytesseract (including quote characters)
+    sample_tsv = (
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+        "5\t1\t1\t1\t1\t1\t10\t20\t50\t18\t95\tCSWE-T0061\n"
+        '5\t1\t1\t1\t1\t2\t80\t40\t35\t16\t88\t"T00O7"\n'
+    )
+    parsed = pdf_plan._parse_tesseract_tsv(sample_tsv)
+    assert parsed["text"] == ["CSWE-T0061", '"T00O7"']
+    assert parsed["left"] == [10, 80]
+    assert parsed["top"] == [20, 40]
+    assert parsed["width"] == [50, 35]
+    assert parsed["height"] == [18, 16]
+    assert pdf_plan._normalize_ocr_tree_token(parsed["text"][1]) == "T0007"
+
+    # End-to-end _run_tesseract_tsv invokes CLI with sibling tessdata env and parses output
+    from PIL import Image
+    import subprocess
+
+    tess_dir = tmp_path / "TessBin"
+    (tess_dir / "tessdata").mkdir(parents=True)
+    stub_exe = tess_dir / "tesseract.exe"
+    stub_exe.write_bytes(b"")
+
+    captured_calls: list[dict[str, object]] = []
+
+    def fake_run(cmd_args, **kwargs):
+        captured_calls.append({"args": cmd_args, "env": kwargs.get("env", {})})
+        return subprocess.CompletedProcess(cmd_args, 0, stdout=sample_tsv, stderr="")
+
+    monkeypatch.delenv("TESSDATA_PREFIX", raising=False)
+    monkeypatch.setattr(pdf_plan.subprocess, "run", fake_run)
+    img = Image.new("L", (40, 20), color=255)
+    run_res = pdf_plan._run_tesseract_tsv(img, str(stub_exe), off_path=True)
+    assert run_res["text"] == ["CSWE-T0061", '"T00O7"']
+    assert captured_calls[0]["args"][0] == str(stub_exe)
+    assert captured_calls[0]["args"][-1] == "tsv"
+    assert captured_calls[0]["env"]["TESSDATA_PREFIX"] == str(tess_dir / "tessdata")
+
+    # /api/status exposes sources.ocr cleanly without pytesseract installed
+    monkeypatch.setenv("TESSERACT_CMD", str(stub_exe))
+    app = create_app(data_dir=tmp_path / "status_data")
+    resp = app.test_client().get("/api/status")
+    assert resp.status_code == 200
+    ocr_info = resp.get_json()["sources"]["ocr"]
+    assert ocr_info["available"] is True
+    assert ocr_info["path"] == str(stub_exe)
+    assert ocr_info["reason"] == "已就緒"
+
+
+

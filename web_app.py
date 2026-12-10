@@ -50,7 +50,7 @@ from portal_sdk import PortalIntegration
 APP_DIR = Path(__file__).resolve().parent
 APP_ID = "housing-report-preparation"
 APP_NAME = "Form 3 Routine Report"
-APP_VERSION = "v1.0"
+APP_VERSION = "v1.1"
 DEFAULT_PORT = 8768
 DEFAULT_TEMPLATE_PATH = APP_DIR / "templates_docx" / "TSC_Form_03_Blank_Template.docx"
 

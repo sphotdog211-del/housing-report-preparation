@@ -56,12 +56,14 @@
         ? `<span class="pill ok">輸出資料夾：已連接</span>`
         : `<span class="pill">輸出資料夾：僅瀏覽器下載</span>`
     );
-    const ocr = src.ocr || {};
-    pills.push(
-      ocr.available
-        ? `<span class="pill ok">OCR 引擎：已就緒</span>`
-        : `<span class="pill err">OCR 引擎：${esc(ocr.reason || "未就緒")}</span>`
-    );
+    const hasOcrField = Object.prototype.hasOwnProperty.call(src, "ocr") && src.ocr && typeof src.ocr === "object";
+    if (!hasOcrField) {
+      pills.push(`<span class="pill err">OCR 引擎：後端尚未重啟（請於統籌頁重啟此工具）</span>`);
+    } else if (src.ocr.available) {
+      pills.push(`<span class="pill ok" title="${esc(src.ocr.path || "")}">OCR 引擎：已就緒</span>`);
+    } else {
+      pills.push(`<span class="pill err">OCR 引擎：${esc(src.ocr.reason || "未就緒")}</span>`);
+    }
     $("sourcePills").innerHTML = pills.join("");
 
     // Populate recent dates datalist suggestions for the single date picker
