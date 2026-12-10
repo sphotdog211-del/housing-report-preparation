@@ -105,6 +105,18 @@ def _format_number(val: Any) -> str:
         return s
 
 
+def split_paths(raw: str) -> list[str]:
+    """Split a multi-line or semicolon-separated path string into clean non-empty paths."""
+    if not raw:
+        return []
+    parts: list[str] = []
+    for line in raw.replace(";", "\n").splitlines():
+        cleaned = line.strip().strip('"').strip("'")
+        if cleaned and cleaned not in parts:
+            parts.append(cleaned)
+    return parts
+
+
 def find_latest_excel(path_or_dir: str | Path, keyword: str = "") -> Path | None:
     """Resolve either a direct .xlsx path or the latest matching .xlsx in a directory."""
     if not path_or_dir:
@@ -690,3 +702,79 @@ def scan_photo_folder(
     res.missing_in_photos = [t for t in attendance_routine_ids if t not in photo_set]
     res.extra_in_photos = [t for t in photo_pruning_non_ks if t not in att_set]
     return res
+
+
+def find_latest_excels_multi(raw_paths: str, keyword: str = "") -> list[Path]:
+    """Resolve one or more paths/directories into a deduplicated list of latest .xlsx files."""
+    resolved: list[Path] = []
+    seen: set[str] = set()
+    for entry in split_paths(raw_paths):
+        found = find_latest_excel(entry, keyword=keyword) or find_latest_excel(entry)
+        if found is not None:
+            key = str(found.resolve())
+            if key not in seen:
+                seen.add(key)
+                resolved.append(found)
+    return resolved
+
+
+def load_referrals_and_estates_multi(
+    xlsx_paths: list[Path],
+) -> tuple[dict[str, list[ReferralRecord]], EstateRegistry]:
+    """Merge Referral SummaryTables and estate maps from multiple files (earlier paths take priority)."""
+    merged_refs: dict[str, list[ReferralRecord]] = {}
+    seen_ref_keys: set[tuple[str, str, str, str]] = set()
+    merged_estates: list[EstateInfo] = []
+    seen_prefixes: set[str] = set()
+
+    for xp in xlsx_paths:
+        refs, reg = load_referral_and_estates(xp)
+        for tid, recs in refs.items():
+            for rec in recs:
+                rkey = (tid, rec.case_no, rec.item_no, rec.date_of_referral)
+                if rkey not in seen_ref_keys:
+                    seen_ref_keys.add(rkey)
+                    merged_refs.setdefault(tid, []).append(rec)
+        for est in reg.items:
+            pkey = est.prefix.upper()
+            if pkey and pkey not in seen_prefixes:
+                seen_prefixes.add(pkey)
+                merged_estates.append(est)
+
+    return merged_refs, EstateRegistry(merged_estates)
+
+
+def find_tram_estate_dirs(tram_roots_raw: str, estate_prefix: str) -> list[Path]:
+    """Find matching <PREFIX> folders across multiple TRAM root directories in priority order."""
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    for entry in split_paths(tram_roots_raw):
+        root = Path(entry)
+        d = find_tram_estate_dir(root, estate_prefix)
+        if d is not None:
+            key = str(d.resolve())
+            if key not in seen:
+                seen.add(key)
+                dirs.append(d)
+    return dirs
+
+
+def load_tram_tree_data_multi(estate_dirs: list[Path]) -> dict[str, dict[str, str]]:
+    """Merge TRAM tree data across multiple estate directories (first directory takes priority)."""
+    merged: dict[str, dict[str, str]] = {}
+    for d in estate_dirs:
+        data = load_tram_tree_data(d)
+        source_label = d.parent.name
+        for tid, info in data.items():
+            if tid not in merged:
+                merged[tid] = {**info, "tram_source": source_label}
+    return merged
+
+
+def collect_tram_pdfs_multi(estate_dirs: list[Path]) -> list[Path]:
+    """Collect PDFs across multiple TRAM estate directories in priority order."""
+    pdfs: list[Path] = []
+    for d in estate_dirs:
+        if d.is_dir():
+            pdfs.extend(sorted(d.glob("*.pdf")))
+    return pdfs

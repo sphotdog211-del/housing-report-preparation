@@ -248,11 +248,18 @@ def extract_location_plans(
         result.missing_trees = list(target_tree_ids)
         return result
 
-    # Prefer detailed sheets (TSP01/TSP02) over overview sheets (A1) when multiple PDFs match
-    def _pdf_priority(p: Path) -> tuple[int, str]:
+    # Preserve parent directory priority order (e.g. TRAM 2024 before TRAM 2023),
+    # and within each directory prefer detailed sheets (TSP01/TSP02) over overview sheets (A1).
+    dir_order: dict[str, int] = {}
+    for p in pdf_paths:
+        pkey = str(p.parent)
+        if pkey not in dir_order:
+            dir_order[pkey] = len(dir_order)
+
+    def _pdf_priority(p: Path) -> tuple[int, int, str]:
         name_u = p.name.upper()
         is_overview = 1 if ("-A1" in name_u or "_A1" in name_u) else 0
-        return (is_overview, name_u)
+        return (dir_order.get(str(p.parent), 999), is_overview, name_u)
 
     sorted_pdfs = sorted(pdf_paths, key=_pdf_priority)
 

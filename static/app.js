@@ -33,15 +33,18 @@
         ? `<span class="pill ok">每日工作表：${esc(src.attendance.name)} (${esc(src.attendance.mtime)})</span>`
         : `<span class="pill err">每日工作表：未設定或找不到</span>`
     );
+    const refs = src.referrals || [];
     pills.push(
-      src.referral?.found
-        ? `<span class="pill ok">Referral 表：${esc(src.referral.name)} (${esc(src.referral.mtime)})</span>`
+      refs.length > 0
+        ? `<span class="pill ok">Referral 表（${refs.length} 份）：${esc(refs.map((r) => r.name).join("、"))}</span>`
         : `<span class="pill warn">Referral 表：未設定</span>`
     );
+    const tramTotal = src.tram_roots_total || 0;
+    const tramOk = src.tram_roots_ok || 0;
     pills.push(
-      src.tram_root_ok
-        ? `<span class="pill ok">TRAM 資料夾：已連接</span>`
-        : `<span class="pill warn">TRAM 資料夾：未設定</span>`
+      tramOk > 0
+        ? `<span class="pill ok">TRAM 資料夾：已連接 ${tramOk}/${tramTotal} 個</span>`
+        : `<span class="pill warn">TRAM 資料夾：未設定或找不到</span>`
     );
     pills.push(
       src.photo_root_ok
@@ -110,8 +113,9 @@
       const histBadge = est.last_generated
         ? `<span class="badge badge-nonroutine">${esc(est.last_generated.username)} 已於 ${esc(est.last_generated.timestamp)} 生成</span>`
         : "";
+      const tramSrcLabel = (est.tram_sources && est.tram_sources.length) ? `(${esc(est.tram_sources.join(" + "))}) ` : "";
       const tramBadge = est.tram_found
-        ? `<span class="pill ok">TRAM: ${est.tram_tree_count} 棵 / PDF ${est.pdf_files.length} 份</span>`
+        ? `<span class="pill ok">TRAM ${tramSrcLabel}: ${est.tram_tree_count} 棵 / PDF ${est.pdf_files.length} 份</span>`
         : `<span class="pill warn">找不到 TRAM/${esc(est.estate_prefix)} 資料夾</span>`;
 
       let photoWarnHtml = "";

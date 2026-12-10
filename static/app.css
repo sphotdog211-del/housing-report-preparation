@@ -74,12 +74,14 @@ body {
 .form-grid label { display: flex; flex-direction: column; gap: 4px; }
 .form-grid label.full-width { grid-column: 1 / -1; }
 .form-grid span { font-size: 13px; font-weight: 600; }
-input[type="text"], input[type="date"], select {
+input[type="text"], input[type="date"], select, textarea {
   padding: 7px 10px;
   border: 1px solid #cbd5e1;
   border-radius: 6px;
   font-size: 14px;
+  font-family: inherit;
   background: #fff;
+  resize: vertical;
 }
 
 .actions-row { margin-top: 12px; display: flex; align-items: center; gap: 12px; }

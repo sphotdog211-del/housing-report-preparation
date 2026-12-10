@@ -31,12 +31,12 @@
           <input type="text" id="cfgAttendance" placeholder="例如：\\diskstation\Tree\ALL attendance GA.xlsx" />
         </label>
         <label>
-          <span>Referral SummaryTable（所在資料夾或檔案路徑）</span>
-          <input type="text" id="cfgReferral" placeholder="例如：\\diskstation\Tree\Referral\" />
+          <span>Referral SummaryTable（可填多行，每行一個資料夾或檔案，合併比對）</span>
+          <textarea id="cfgReferral" rows="2" placeholder="每行一個路徑，例如：&#10;\\diskstation\Tree\Referral_2026&#10;\\diskstation\Tree\Referral_2025"></textarea>
         </label>
         <label>
-          <span>TRAM 根目錄（內含 CO、CSWE、HAHQ 等屋邨資料夾）</span>
-          <input type="text" id="cfgTram" placeholder="例如：\\diskstation\Tree\TRAM" />
+          <span>TRAM 根目錄（可填多行，上方優先，缺樹自動往下方年份補齊）</span>
+          <textarea id="cfgTram" rows="2" placeholder="每行一個路徑（上方優先），例如：&#10;\\diskstation\Tree\TRAM_2024&#10;\\diskstation\Tree\TRAM_2023"></textarea>
         </label>
         <label>
           <span>樹木相片根目錄（選用，用於交叉核對與完成標記檢查）</span>

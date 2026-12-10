@@ -29,14 +29,17 @@ from flask import Flask, jsonify, render_template, request, send_file
 
 from data_sources import (
     EstateRegistry,
+    collect_tram_pdfs_multi,
     find_latest_excel,
-    find_tram_estate_dir,
+    find_latest_excels_multi,
+    find_tram_estate_dirs,
     list_recent_attendance_dates,
     load_attendance_for_date,
-    load_referral_and_estates,
-    load_tram_tree_data,
+    load_referrals_and_estates_multi,
+    load_tram_tree_data_multi,
     normalize_tree_id,
     scan_photo_folder,
+    split_paths,
 )
 from docx_builder import (
     build_form3_docx,
@@ -232,7 +235,7 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
         try:
             cfg = load_settings()
             work_date = datetime.strptime(job["date"], "%Y-%m-%d").date()
-            tram_root = Path(cfg["tram_root"]) if cfg["tram_root"] else None
+            tram_roots_raw = cfg["tram_root"]
             output_dir = Path(cfg["output_dir"]) if (job.get("save_to_server") and cfg["output_dir"]) else None
             job_out_dir = jobs_dir / job_id
             job_out_dir.mkdir(parents=True, exist_ok=True)
@@ -301,10 +304,10 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
                     else:
                         server_dest = output_dir / filename
 
-                # Load TRAM tree data & PDF plans
-                tram_dir = find_tram_estate_dir(tram_root, estate_prefix) if tram_root else None
-                tram_trees = load_tram_tree_data(tram_dir) if tram_dir else {}
-                pdf_paths = sorted(tram_dir.glob("*.pdf")) if tram_dir else []
+                # Load TRAM tree data & PDF plans across all configured TRAM roots (priority order)
+                tram_dirs = find_tram_estate_dirs(tram_roots_raw, estate_prefix)
+                tram_trees = load_tram_tree_data_multi(tram_dirs) if tram_dirs else {}
+                pdf_paths = collect_tram_pdfs_multi(tram_dirs) if tram_dirs else []
 
                 tree_rows: list[dict[str, str]] = []
                 missing_in_tram: list[str] = []
@@ -434,9 +437,12 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
     def api_status():
         user, role = _current_user()
         cfg = load_settings()
-        ref_file = find_latest_excel(cfg["referral_path"], keyword="referral") or find_latest_excel(cfg["referral_path"])
+        ref_files = find_latest_excels_multi(cfg["referral_path"], keyword="referral")
         att_file = find_latest_excel(cfg["attendance_path"], keyword="attendance") or find_latest_excel(cfg["attendance_path"])
         recent_dates = list_recent_attendance_dates(att_file) if att_file else []
+
+        tram_roots = split_paths(cfg["tram_root"])
+        tram_ok_list = [p for p in tram_roots if Path(p).is_dir()]
 
         return jsonify(
             {
@@ -445,9 +451,12 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
                 "version": APP_VERSION,
                 "settings": cfg,
                 "sources": {
-                    "referral": _file_meta(ref_file),
+                    "referral": _file_meta(ref_files[0]) if ref_files else _file_meta(None),
+                    "referrals": [_file_meta(f) for f in ref_files],
                     "attendance": _file_meta(att_file),
-                    "tram_root_ok": bool(cfg["tram_root"] and Path(cfg["tram_root"]).is_dir()),
+                    "tram_root_ok": len(tram_ok_list) > 0,
+                    "tram_roots_total": len(tram_roots),
+                    "tram_roots_ok": len(tram_ok_list),
                     "photo_root_ok": bool(cfg["photo_root"] and Path(cfg["photo_root"]).is_dir()),
                     "output_dir_ok": bool(cfg["output_dir"] and Path(cfg["output_dir"]).is_dir()),
                 },
@@ -475,18 +484,18 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
             return jsonify({"error": "日期格式錯誤，請使用 YYYY-MM-DD"}), 400
 
         cfg = load_settings()
-        ref_file = find_latest_excel(cfg["referral_path"], keyword="referral") or find_latest_excel(cfg["referral_path"])
+        ref_files = find_latest_excels_multi(cfg["referral_path"], keyword="referral")
         att_file = find_latest_excel(cfg["attendance_path"], keyword="attendance") or find_latest_excel(cfg["attendance_path"])
         if not att_file:
             return jsonify({"error": "尚未設定或找不到每日工作 Excel（ALL attendance GA.xlsx）"}), 400
 
         referrals_by_tree: dict[str, list[Any]] = {}
         registry = EstateRegistry()
-        if ref_file:
-            referrals_by_tree, registry = load_referral_and_estates(ref_file)
+        if ref_files:
+            referrals_by_tree, registry = load_referrals_and_estates_multi(ref_files)
 
         attendance = load_attendance_for_date(att_file, target_date)
-        tram_root = Path(cfg["tram_root"]) if cfg["tram_root"] else None
+        tram_roots_raw = cfg["tram_root"]
         photo_root = Path(cfg["photo_root"]) if cfg["photo_root"] else None
         output_dir = Path(cfg["output_dir"]) if cfg["output_dir"] else None
         history = load_history()
@@ -507,10 +516,11 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
             pure_pruning_ids = [it.tree_id for it in items if it.is_pure_pruning and it.tree_id]
             photo_check = scan_photo_folder(photo_root, target_date, estate_chi, pure_pruning_ids)
 
-            # Load TRAM tree data & PDF availability
-            tram_dir = find_tram_estate_dir(tram_root, estate_prefix) if tram_root else None
-            tram_trees = load_tram_tree_data(tram_dir) if tram_dir else {}
-            pdf_files = [p.name for p in sorted(tram_dir.glob("*.pdf"))] if tram_dir else []
+            # Load TRAM tree data & PDF availability across all configured TRAM roots (priority order)
+            tram_dirs = find_tram_estate_dirs(tram_roots_raw, estate_prefix)
+            tram_trees = load_tram_tree_data_multi(tram_dirs) if tram_dirs else {}
+            pdf_paths = collect_tram_pdfs_multi(tram_dirs) if tram_dirs else []
+            pdf_files = [p.name for p in pdf_paths]
 
             classified_trees: list[dict[str, Any]] = []
             routine_count = 0
@@ -551,6 +561,7 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
                         "note": it.note,
                         "selected": default_selected,
                         "in_tram": tram_info is not None,
+                        "tram_source": tram_info.get("tram_source", "") if tram_info else "",
                         "species": tram_info["species"] if tram_info else "",
                         "dbh": tram_info["dbh"] if tram_info else "",
                         "height": tram_info["height"] if tram_info else "",
@@ -580,7 +591,8 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
                     "routine_count": routine_count,
                     "total_count": len(classified_trees),
                     "default_checked": estate_default_checked,
-                    "tram_found": tram_dir is not None,
+                    "tram_found": len(tram_dirs) > 0,
+                    "tram_sources": [d.parent.name for d in tram_dirs],
                     "tram_tree_count": len(tram_trees),
                     "pdf_files": pdf_files,
                     "photo_check": photo_check.to_dict(),
@@ -593,7 +605,8 @@ def create_app(data_dir: Path | None = None, template_path: Path | None = None) 
         return jsonify(
             {
                 "date": date_str,
-                "referral_file": _file_meta(ref_file),
+                "referral_file": _file_meta(ref_files[0]) if ref_files else _file_meta(None),
+                "referral_files": [_file_meta(f) for f in ref_files],
                 "attendance_file": _file_meta(att_file),
                 "estates": estates_out,
             }
