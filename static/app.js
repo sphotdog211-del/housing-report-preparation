@@ -309,16 +309,28 @@
   }
 
   async function pollJob(jobId) {
-    const res = await fetch(`./api/jobs/${encodeURIComponent(jobId)}`, {
-      headers: { "X-Requested-With": "fetch" },
-    });
-    const job = await res.json();
+    let job;
+    try {
+      const res = await fetch(`./api/jobs/${encodeURIComponent(jobId)}`, {
+        headers: { "X-Requested-With": "fetch" },
+      });
+      job = await res.json();
+      if (!res.ok) {
+        $("jobPanel").classList.remove("hidden");
+        $("jobContent").innerHTML = `<div class="alert">${esc(apiErrorMsg(res, job, "查詢任務狀態失敗"))}</div>`;
+        return;
+      }
+    } catch (err) {
+      setTimeout(() => pollJob(jobId), 1200);
+      return;
+    }
     const panel = $("jobPanel");
     panel.classList.remove("hidden");
 
     if (job.status === "queued" || job.status === "running") {
-      $("jobContent").innerHTML = `<p>任務執行中（${esc(job.status)}），正在截圖 Location Plan 並生成 Word…</p>`;
-      setTimeout(() => pollJob(jobId), 800);
+      const prog = job.progress ? `<div class="estate-sub" style="margin-top:6px;color:#0f766e;font-weight:500;">${esc(job.progress)}</div>` : "";
+      $("jobContent").innerHTML = `<p>任務執行中（${esc(job.status)}），正在截圖 Location Plan 並生成 Word…${prog}</p>`;
+      setTimeout(() => pollJob(jobId), 600);
       return;
     }
 

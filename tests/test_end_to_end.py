@@ -505,7 +505,7 @@ def test_title_block_text_does_not_skip_ocr_and_prefix_matching(tmp_path: Path, 
 
     # Empty OCR pass must NOT poison the disk cache
     monkeypatch.undo()
-    cache_file = pdf_plan._ocr_cache_path(pdf_file, 0, engine_tag="v3_tess")
+    cache_file = pdf_plan._ocr_cache_path(pdf_file, 0, engine_tag="v4_tess")
     cache_file.unlink(missing_ok=True)
     monkeypatch.setattr(pdf_plan, "_is_rapidocr_available", lambda: False)
     monkeypatch.setattr(pdf_plan, "_find_tesseract_bin", lambda: ("/usr/bin/tesseract", False))
@@ -1026,6 +1026,70 @@ def test_sparse_shx_annotations_still_trigger_ocr(tmp_path: Path, monkeypatch):
     assert len(res.crops) == 1
 
 
+def test_two_phase_ocr_early_stop_overview_order_and_prefix_abbrev(tmp_path: Path, monkeypatch):
+    """Verify TSP00 scans LAST, OCR stops as soon as all trees are found, and KM/KNM & T-0201 variants match."""
+    import pymupdf
+    import pdf_plan
 
+    # Token normalization & 2-vs-3 char prefix compatibility (Kin Ming Estate KNM vs KM / KME / T-0201)
+    assert pdf_plan._normalize_ocr_tree_token("KNM-T-0201") == "KNM-T0201"
+    assert pdf_plan._normalize_ocr_tree_token("T-0202") == "T0202"
+    assert pdf_plan._prefixes_compatible("KNM", "KM", allow_fuzzy=False) is True
+    assert pdf_plan._prefixes_compatible("KNM", "KME", allow_fuzzy=False) is True
+    assert pdf_plan._prefixes_compatible("KNM", "KT", allow_fuzzy=False) is False
 
+    # Create 3 sheets: KNM_TSP00.pdf (overview), KNM_TSP01.pdf (detail 1), KNM_TSP02.pdf (detail 2)
+    tsp00 = tmp_path / "KNM_TSP00.pdf"
+    tsp01 = tmp_path / "KNM_TSP01.pdf"
+    tsp02 = tmp_path / "KNM_TSP02.pdf"
+    for p in (tsp00, tsp01, tsp02):
+        d = pymupdf.open()
+        d.new_page(width=1191, height=842)
+        d.save(p)
+        d.close()
 
+    ocr_order: list[str] = []
+    progress_msgs: list[str] = []
+
+    def fake_ocr(pdf_path: Path, _page, _pno, *, tile_progress_cb=None, **_kw):
+        ocr_order.append(pdf_path.name)
+        if tile_progress_cb is not None:
+            tile_progress_cb(1, 12)
+        if pdf_path.name == "KNM_TSP01.pdf":
+            # Return abbreviated KM-T0201 and prefixless T0202 — covers ALL requested trees!
+            return [
+                ("KM-T0201", pymupdf.Rect(240, 260, 270, 270)),
+                ("T0202", pymupdf.Rect(300, 280, 325, 290)),
+            ]
+        return [("KNM-T0999", pymupdf.Rect(500, 500, 530, 510))]
+
+    monkeypatch.setattr(pdf_plan, "_extract_page_labels_ocr", fake_ocr)
+
+    # Pass tsp00 FIRST in input list to verify _pdf_priority pushes TSP00 behind TSP01 & TSP02
+    res = pdf_plan.extract_location_plans(
+        [tsp00, tsp01, tsp02],
+        ["KNM-T0201", "KNM-T0202"],
+        progress_cb=progress_msgs.append,
+    )
+
+    # Because KNM_TSP01 found both target trees, neither KNM_TSP02 nor KNM_TSP00 should run OCR!
+    assert ocr_order == ["KNM_TSP01.pdf"]
+    assert set(res.matched_trees) == {"KNM-T0201", "KNM-T0202"}
+    assert res.missing_trees == []
+    assert any("區塊 1/12" in m for m in progress_msgs)
+    assert any("KNM_TSP02.pdf" in d and "已集齊樹號略過OCR" in d for d in res.diagnostics)
+    assert any("KNM_TSP00.pdf" in d and "已集齊樹號略過OCR" in d for d in res.diagnostics)
+
+    # Also verify Phase 1 SHX across Sheet 2 prevents ANY OCR on Sheet 1 when Sheet 2 has native SHX hits
+    d2 = pymupdf.open()
+    p2 = d2.new_page(width=1191, height=842)
+    for idx, tag in enumerate(("KNM-T0201", "KNM-T0202")):
+        a = p2.add_text_annot((200 + idx * 50, 300), tag)
+        a.update()
+    d2.save(tsp02)
+    d2.close()
+
+    ocr_order.clear()
+    res2 = pdf_plan.extract_location_plans([tsp00, tsp01, tsp02], ["KNM-T0201", "KNM-T0202"])
+    assert ocr_order == []  # Zero OCR calls needed!
+    assert set(res2.matched_trees) == {"KNM-T0201", "KNM-T0202"}

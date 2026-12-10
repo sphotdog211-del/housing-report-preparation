@@ -45,7 +45,7 @@ from docx_builder import (
     build_output_filename,
     inspect_existing_docx,
 )
-from pdf_plan import extract_location_plans, get_ocr_status
+from pdf_plan import extract_location_plans, get_ocr_status, set_ocr_cache_dir
 from portal_sdk import PortalIntegration
 from referral_verifier import (
     CompletedReferralStore,
@@ -56,7 +56,7 @@ from referral_verifier import (
 APP_DIR = Path(__file__).resolve().parent
 APP_ID = "housing-report-preparation"
 APP_NAME = "Form 3 Routine Report"
-APP_VERSION = "v1.8"
+APP_VERSION = "v1.9"
 DEFAULT_PORT = 8768
 DEFAULT_TEMPLATE_PATH = APP_DIR / "templates_docx" / "TSC_Form_03_Blank_Template.docx"
 
@@ -113,6 +113,7 @@ def create_app(
 
     store_dir = data_dir or _resolve_data_dir()
     store_dir.mkdir(parents=True, exist_ok=True)
+    set_ocr_cache_dir(store_dir / "ocr_cache")
     jobs_dir = store_dir / "jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
     settings_file = store_dir / "settings.json"
@@ -208,8 +209,13 @@ def create_app(
             if not job:
                 return
             job["status"] = "running"
+            job["progress"] = "正在初始化生成任務…"
             job["started_at"] = _now_str()
             worker_busy["busy"] = True
+
+        def _set_progress(msg: str) -> None:
+            with state_lock:
+                job["progress"] = msg
 
         t0 = time.time()
         try:
@@ -221,11 +227,13 @@ def create_app(
             job_out_dir.mkdir(parents=True, exist_ok=True)
 
             results: list[dict[str, Any]] = []
-            for est_req in job["estates"]:
+            total_estates = len(job["estates"])
+            for est_idx, est_req in enumerate(job["estates"], 1):
                 estate_eng = est_req["estate_english"].strip()
                 estate_prefix = est_req.get("estate_prefix", "").strip().upper()
                 tree_ids = [normalize_tree_id(t) for t in est_req.get("tree_ids", []) if t.strip()]
                 save_mode = est_req.get("save_mode", "normal")  # "normal" | "new_version"
+                est_tag = f"[{est_idx}/{total_estates}] {estate_eng}"
 
                 if not tree_ids:
                     results.append(
@@ -285,6 +293,8 @@ def create_app(
                         server_dest = output_dir / filename
 
                 # Load TRAM tree data & PDF plans across all configured TRAM roots (priority order)
+                t_est0 = time.time()
+                _set_progress(f"{est_tag}：正在讀取 TRAM 樹木資料與圖則清單…")
                 estate_chi = est_req.get("estate_chinese", "").strip()
                 tram_dirs = find_tram_estate_dirs(
                     tram_roots_raw,
@@ -313,7 +323,13 @@ def create_app(
                             }
                         )
 
-                plan_res = extract_location_plans(pdf_paths, tree_ids)
+                t_plan0 = time.time()
+                plan_res = extract_location_plans(
+                    pdf_paths,
+                    tree_ids,
+                    progress_cb=lambda m, _tag=est_tag: _set_progress(f"{_tag}：{m}"),
+                )
+                t_plan_s = round(time.time() - t_plan0, 2)
                 diagnostics: list[str] = []
                 if tram_dirs:
                     diagnostics.append(
@@ -326,6 +342,7 @@ def create_app(
                 # Always build into job_out_dir for browser download
                 download_name = server_dest.name if server_dest else filename
                 local_out = job_out_dir / download_name
+                _set_progress(f"{est_tag}：正在組裝 Word 報告（{download_name}）…")
                 build_form3_docx(
                     template_path=tpl_path,
                     output_path=local_out,
@@ -342,6 +359,13 @@ def create_app(
                     tmp_s.write_bytes(local_out.read_bytes())
                     os.replace(tmp_s, server_dest)
                     saved_server_path = str(server_dest)
+
+                t_est_s = round(time.time() - t_est0, 2)
+                print(
+                    f"[generate] {estate_eng} trees={len(tree_rows)} crops={len(plan_res.crops)} "
+                    f"missing_pdf={len(plan_res.missing_trees)} plan_s={t_plan_s}s total_s={t_est_s}s",
+                    flush=True,
+                )
 
                 hist_key = f"{job['date']}|{estate_eng}"
                 record_history(
@@ -375,6 +399,7 @@ def create_app(
             with state_lock:
                 job["results"] = results
                 job["status"] = "done"
+                job["progress"] = ""
                 job["finished_at"] = _now_str()
                 job["elapsed_s"] = elapsed
 
@@ -411,6 +436,7 @@ def create_app(
             )
             with state_lock:
                 job["status"] = "error"
+                job["progress"] = ""
                 job["error"] = f"{exc}" + (f"（錯誤編號：{error_code}）" if error_code else "")
                 if error_code:
                     job["error_code"] = error_code
@@ -929,6 +955,7 @@ def create_app(
             "save_to_server": save_to_server,
             "estates": estates,
             "status": "queued",
+            "progress": "排隊等候執行中…",
             "created_at": _now_str(),
             "results": [],
         }
@@ -943,7 +970,8 @@ def create_app(
             job = jobs.get(job_id)
             if not job:
                 return jsonify({"error": "找不到任務"}), 404
-            return jsonify(job)
+            snapshot = dict(job)
+        return jsonify(snapshot)
 
     @app.get("/api/jobs/<job_id>/download/<path:filename>")
     def api_download_one(job_id: str, filename: str):
