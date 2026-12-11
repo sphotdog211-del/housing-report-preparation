@@ -61,6 +61,40 @@ def normalize_host_for_scheme(netloc: str, scheme: str) -> str:
     return host
 
 
+def resolve_intranet_data_dir(app_root: Path | None = None) -> Path | None:
+    """Discover INTRANET_DATA_DIR consistently across sibling CK Workspace sub-tools."""
+    env_dir = os.environ.get("INTRANET_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).resolve()
+    root = (app_root or Path.cwd()).resolve()
+    for portal_rel in (
+        Path("..") / "intranet-portal",
+        Path("..") / "intranet-portal-main",
+        Path("..") / "intranet-portal-main" / "intranet-portal-main",
+        Path("..") / ".." / "intranet-portal",
+        Path("..") / ".." / "intranet-portal-main" / "intranet-portal-main",
+    ):
+        portal_dir = (root / portal_rel).resolve()
+        marker = portal_dir / ".autostart_data_dir"
+        if marker.is_file():
+            try:
+                lines = marker.read_text(encoding="utf-8-sig").strip().splitlines()
+                if lines and lines[0].strip():
+                    cand = Path(lines[0].strip()).resolve()
+                    if cand.is_dir():
+                        return cand
+            except OSError:
+                pass
+        fallback_dir = portal_dir / "portal_data"
+        if fallback_dir.is_dir():
+            return fallback_dir.resolve()
+    if os.name == "nt":
+        win_dir = Path(r"C:\IntranetData")
+        if win_dir.is_dir():
+            return win_dir
+    return None
+
+
 class PortalSecretLoader:
     """Dynamically load and stat-cache `portal_secret.key` with sibling auto-discovery."""
 
@@ -390,6 +424,85 @@ class PortalIntegration:
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("Portal output-targets fetch failed (%s): %s", portal_url, exc)
             return []
+
+    def fetch_portal_users(self) -> list[dict[str, Any]]:
+        """Fetch non-sensitive user summaries from CK Workspace for app-level collaboration permissions."""
+        secret = self.secret_loader.get()
+        portal_url = self.portal_internal_url
+        if not secret or not portal_url:
+            return []
+        req = urllib.request.Request(
+            f"{portal_url}/api/internal/users",
+            method="GET",
+            headers={"X-Portal-Secret": secret},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                parsed = json.loads(resp.read(131072).decode("utf-8", errors="replace"))
+                users = parsed.get("users") if isinstance(parsed, dict) else None
+                return users if isinstance(users, list) else []
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Portal users fetch failed (%s): %s", portal_url, exc)
+            return []
+
+    def _post_work_event_worker(self, url: str, secret: str, body: bytes) -> dict[str, Any] | None:
+        req = urllib.request.Request(
+            f"{url}/api/internal/work-events",
+            data=body,
+            method="POST",
+            headers={
+                "X-Portal-Secret": secret,
+                "Content-Type": "application/json; charset=utf-8",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                parsed = json.loads(resp.read(131072).decode("utf-8", errors="replace"))
+                return parsed if isinstance(parsed, dict) else {"ok": True}
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Portal work-event report failed (%s): %s", url, exc)
+            return None
+
+    def report_work_event(
+        self,
+        event: dict[str, Any],
+        *,
+        async_send: bool = True,
+        username: str | None = None,
+        client_ip: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Send a structured workflow state event to Work Tracer via CK Workspace internal router."""
+        secret = self.secret_loader.get()
+        portal_url = self.portal_internal_url
+        if not secret or not portal_url or not isinstance(event, dict):
+            return None
+        if username is None or client_ip is None:
+            try:
+                cur_user, _role, cur_ip = self.current_identity()
+            except RuntimeError:
+                cur_user, cur_ip = "", ""
+            if username is None:
+                username = cur_user
+            if client_ip is None:
+                client_ip = cur_ip
+        payload = dict(event)
+        payload.setdefault("source_app", self.app_id)
+        payload.setdefault("source_app_name", self.app_name)
+        payload.setdefault("actor", username or "")
+        payload.setdefault("client_ip", client_ip or "")
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if async_send:
+            threading.Thread(
+                target=self._post_work_event_worker,
+                args=(portal_url, secret, body),
+                daemon=True,
+            ).start()
+            return None
+        return self._post_work_event_worker(portal_url, secret, body)
+
+    def resolve_intranet_data_dir(self) -> Path | None:
+        """Discover shared INTRANET_DATA_DIR consistently across sibling CK Workspace sub-tools."""
+        return resolve_intranet_data_dir(self.secret_loader._app_root)
 
     # ── Security Guards & Standard Routes ─────────────────────────────────────
 
