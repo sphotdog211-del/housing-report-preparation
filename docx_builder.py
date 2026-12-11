@@ -54,7 +54,7 @@ ARROW_CX_EMU = 340000  # ~0.37 in horizontal arrow length
 ARROW_CY_EMU = 18000  # ~0.02 in (~1.4 pt, visually horizontal '<-' pointing straight at end of Tree ID)
 ARROW_DIAG_CX_EMU = 290000  # fallback diagonal corner arrow width when both left & right collide
 ARROW_DIAG_CY_EMU = 150000  # fallback diagonal corner arrow height
-TIP_GAP_EMU = 42000  # ~0.046 in clear gap between Tree ID edge and arrowhead tip
+TIP_GAP_EMU = 26000  # ~0.028 in (~2 pt) snug clear gap between Tree ID edge and arrowhead tip
 
 DATE_PLACEHOLDER_RE = re.compile(r"xx\s*/\s*xx\s*/\s*\d{4}", re.IGNORECASE)
 

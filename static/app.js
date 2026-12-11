@@ -352,7 +352,7 @@
     $("jobContent").innerHTML = results.map((r) => {
       if (r.status === "success") {
         const warns = [];
-        if (r.missing_in_tram?.length) warns.push(`TRAM 缺資料：${r.missing_in_tram.join(", ")}`);
+        if (r.missing_in_tram?.length) warns.push(`TRAM 無紀錄（已略過圖則）：${r.missing_in_tram.join(", ")}`);
         if (r.missing_in_pdf?.length) warns.push(`PDF 找不到樹號：${r.missing_in_pdf.join(", ")}`);
         if (r.note) warns.push(r.note);
         const diagLine =

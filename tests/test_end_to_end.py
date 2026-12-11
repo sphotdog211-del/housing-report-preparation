@@ -505,7 +505,7 @@ def test_title_block_text_does_not_skip_ocr_and_prefix_matching(tmp_path: Path, 
 
     # Empty OCR pass must NOT poison the disk cache
     monkeypatch.undo()
-    cache_file = pdf_plan._ocr_cache_path(pdf_file, 0, engine_tag="v5_tess")
+    cache_file = pdf_plan._ocr_cache_path(pdf_file, 0, engine_tag="v6_tess")
     cache_file.unlink(missing_ok=True)
     monkeypatch.setattr(pdf_plan, "_is_rapidocr_available", lambda: False)
     monkeypatch.setattr(pdf_plan, "_find_tesseract_bin", lambda: ("/usr/bin/tesseract", False))
@@ -1272,3 +1272,248 @@ def test_knm_outlier_split_and_smg_closest_pair_regrouping_and_a1_zoom():
     smg_sets = [{t for t, _ in cl} for cl in smg_clusters]
     assert {"SMG-T0001", "SMG-T0002", "SMG-T0003", "SMG-T0004"} in smg_sets
     assert {"SMG-T0016", "SMG-T0017", "SMG-T0178"} in smg_sets
+
+
+def test_v23_compound_glued_ocr_faint_icon_and_phase2b_rescue(tmp_path: Path, monkeypatch):
+    """Verify v2.3 recovery of glued multi-tree labels, faint/icon-attached labels, split vector words, and hybrid SHX + Phase 2B high-zoom rescue."""
+    import pymupdf
+    import pdf_plan
+
+    # 1. Glued multi-tree & landmark-attached detections + tree crown icon prefix ('OPL-T0011', 'IOPL-T0011')
+    raw_detections = [
+        ([[100, 200], [260, 200], [260, 224], [100, 224]], "KYE-T0081KYE-T0109", 0.99),
+        ([[300, 200], [470, 200], [470, 224], [300, 224]], "KYE-T0220 KYE-T0105", 0.98),
+        ([[100, 300], [340, 300], [340, 324], [100, 324]], "LYM-T1549LYM-T1550LYM-T1551", 0.96),
+        ([[500, 200], [720, 200], [720, 224], [500, 224]], "KYE-T0106Football Field", 0.99),
+        ([[100, 400], [190, 400], [190, 424], [100, 424]], "IOPL-T0011", 0.78),
+        ([[220, 400], [300, 400], [300, 424], [220, 424]], "PL→T0047", 0.91),
+    ]
+    extracted = pdf_plan._extract_region_labels_from_rapidocr(
+        raw_detections, pymupdf.Rect(0, 0, 1000, 800), scale=1.0
+    )
+    tokens = {t for t, _ in extracted}
+    for expected_tok in (
+        "KYE-T0081",
+        "KYE-T0109",
+        "KYE-T0220",
+        "KYE-T0105",
+        "LYM-T1549",
+        "LYM-T1550",
+        "LYM-T1551",
+        "KYE-T0106",
+        "PL-T0011",
+        "PL-T0047",
+    ):
+        assert expected_tok in tokens, f"Missing {expected_tok} in {sorted(tokens)}"
+
+    # Verify proportional X slicing separated KYE-T0081 (left half) and KYE-T0109 (right half)
+    r_0081 = pdf_plan._match_tree_in_labels("KYE-T0081", extracted, allow_fuzzy_prefix=True)
+    r_0109 = pdf_plan._match_tree_in_labels("KYE-T0109", extracted, allow_fuzzy_prefix=True)
+    assert r_0081 is not None and r_0109 is not None
+    assert r_0081.x1 <= r_0109.x0 + 1.0
+
+    # 2. Spatially split vector text across separate BT..ET blocks ('LYM' + '-' + 'T1549' & 'STA-' + 'T0006')
+    vec_pdf = tmp_path / "LYM_Vector_Split.pdf"
+    doc_v = pymupdf.open()
+    pv = doc_v.new_page(width=842, height=595)
+    pv.insert_text((120, 200), "LYM", fontsize=8)
+    pv.insert_text((138, 200), "-", fontsize=8)
+    pv.insert_text((143, 200), "T1549", fontsize=8)
+    pv.insert_text((300, 200), "STA-", fontsize=8)
+    pv.insert_text((321, 200), "T0006", fontsize=8)
+    doc_v.save(vec_pdf)
+    doc_v.close()
+
+    doc_v2 = pymupdf.open(vec_pdf)
+    try:
+        v_labels = pdf_plan._collect_vector_word_labels(doc_v2[0])
+        assert pdf_plan._match_tree_in_labels("LYM-T1549", v_labels) is not None
+        assert pdf_plan._match_tree_in_labels("STA-T0006", v_labels) is not None
+    finally:
+        doc_v2.close()
+
+    # 3. Hybrid partial-SHX page (25 SHX annotations that miss target LYM-T1549) must NOT prematurely block OCR,
+    #    and must escalate from Phase 2A (high_zoom=False) to Phase 2B (high_zoom=True) when still unfound!
+    hyb_pdf = tmp_path / "LYM_Hybrid_Plan.pdf"
+    doc_h = pymupdf.open()
+    ph = doc_h.new_page(width=1191, height=842)
+    for idx in range(1, 26):
+        annot = ph.add_text_annot((50 + idx * 20, 80), f"LYM-T{idx:04d}")
+        annot.update()
+    doc_h.save(hyb_pdf)
+    doc_h.close()
+
+    ocr_calls: list[bool] = []
+
+    def fake_zoom_ocr(_pdf_path, _page, _pno, *, target_tree_ids=None, tile_progress_cb=None, high_zoom=False):
+        ocr_calls.append(bool(high_zoom))
+        if not high_zoom:
+            # Phase 2A finds LYM-T0025 only; tiny LYM-T1549 still missing
+            return [("LYM-T0025", pymupdf.Rect(550, 80, 580, 90))]
+        # Phase 2B high-zoom rescue finds tiny LYM-T1549!
+        return [
+            ("LYM-T0025", pymupdf.Rect(550, 80, 580, 90)),
+            ("LYM-T1549", pymupdf.Rect(780, 420, 812, 428)),
+        ]
+
+    monkeypatch.setattr(pdf_plan, "_is_rapidocr_available", lambda: True)
+    monkeypatch.setattr(pdf_plan, "_extract_page_labels_ocr", fake_zoom_ocr)
+
+    res = pdf_plan.extract_location_plans([hyb_pdf], ["LYM-T0005", "LYM-T1549"])
+    assert ocr_calls == [False, True], f"Expected Phase 2A then Phase 2B high-zoom, got {ocr_calls}"
+    assert set(res.matched_trees) == {"LYM-T0005", "LYM-T1549"}
+    assert res.missing_trees == []
+
+
+def test_v23_skip_non_tram_trees_and_multi_tram_dirs(tmp_path: Path, monkeypatch):
+    """Verify multi-folder TRAM lookup and skipping missing_in_tram trees from Location Plan positioning/arrows."""
+    import openpyxl
+    import pymupdf
+    from lxml import etree
+    from data_sources import find_tram_estate_dirs, load_tram_tree_data_multi
+    import pdf_plan
+    from web_app import create_app
+
+    # 1. Multi-folder TRAM lookup within a single tram_root (e.g. Phase 1 Excel + Phase 2 PDF)
+    tram_root = tmp_path / "tram_2026"
+    dir_p1 = tram_root / "01_Po Lam Estate (Excel)"
+    dir_p2 = tram_root / "02_Po Lam Estate (Plans)"
+    dir_p1.mkdir(parents=True)
+    dir_p2.mkdir(parents=True)
+
+    wb_tram = openpyxl.Workbook()
+    ws_t = wb_tram.active
+    ws_t.append(["Tree No.", "Tree Species", "Height (m)", "Crown Spread (m)", "Aggregated DBH (mm)"])
+    for tid in ("PL-T0011", "PL-T0030", "PL-T0031", "PL-T0051"):
+        ws_t.append([tid, "Bauhinia variegata", 8, 5, 210])
+    wb_tram.save(dir_p1 / "PL_TRAM.xlsx")
+
+    plan_pdf = dir_p2 / "PL_TSP01.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=842, height=595)
+    for i, tid in enumerate(("PL-T0011", "PL-T0030", "PL-T0031", "PL-T0051")):
+        annot = page.add_text_annot((150 + i * 35, 220), tid)
+        annot.update()
+    doc.save(plan_pdf)
+    doc.close()
+
+    dirs_found = find_tram_estate_dirs(str(tram_root), "Po Lam Estate", "PL", "寶林邨")
+    assert len(dirs_found) == 2
+    records = load_tram_tree_data_multi(dirs_found)
+    assert set(records.keys()) == {"PL-T0011", "PL-T0030", "PL-T0031", "PL-T0051"}
+
+    # Also setup Tsui Lam Estate with an empty/non-matching TRAM record set so all 4 TLM trees are missing_in_tram
+    dir_tlm = tram_root / "Tsui Lam Estate"
+    dir_tlm.mkdir(parents=True)
+    wb_tlm = openpyxl.Workbook()
+    ws_tlm = wb_tlm.active
+    ws_tlm.append(["Tree No.", "Tree Species", "Height (m)", "Crown Spread (m)", "Aggregated DBH (mm)"])
+    ws_tlm.append(["TLM-T0001", "Ficus microcarpa", 9, 6, 300])  # Only T0001 in TRAM; T0101..T0104 absent!
+    wb_tlm.save(dir_tlm / "TLM_TRAM.xlsx")
+    tlm_pdf = dir_tlm / "TLM_TSP01.pdf"
+    doc_tlm = pymupdf.open()
+    doc_tlm.new_page(width=842, height=595)
+    doc_tlm.save(tlm_pdf)
+    doc_tlm.close()
+
+    att_xlsx = tmp_path / "ALL_attendance.xlsx"
+    wb_att = openpyxl.Workbook()
+    ws_a = wb_att.active
+    ws_a.title = "12-2026GA"
+    ws_a.append(
+        [
+            date(2026, 12, 10),
+            "Po Lam Estate",
+            "PL-T0011 修",
+            "PL-T0030 修",
+            "PL-T0031 修",
+            "PL-T0051 修",
+            "PL-T0053 修",  # NOT in TRAM -> must be in Summary Table, but skipped for PDF & arrows!
+            "PL-T0054 修",  # NOT in TRAM -> must be in Summary Table, but skipped for PDF & arrows!
+        ]
+    )
+    ws_a.append([date(2026, 12, 10), "Tsui Lam Estate", "TLM-T0101 修", "TLM-T0102 修"])
+    wb_att.save(att_xlsx)
+
+    ref_xlsx = tmp_path / "Referral.xlsx"
+    wb_ref = openpyxl.Workbook()
+    ws_r = wb_ref.active
+    ws_r.title = "總"
+    ws_r.append(["Item", "Date of Referral", "Estate", "Case No.", "Tree No.", "Recommendation", "Actual Completion Date"])
+    wb_ref.save(ref_xlsx)
+
+    ocr_spy = {"calls": 0}
+    orig_ocr = pdf_plan._extract_page_labels_ocr
+
+    def spy_ocr(*a, **kw):
+        ocr_spy["calls"] += 1
+        return orig_ocr(*a, **kw)
+
+    monkeypatch.setattr(pdf_plan, "_extract_page_labels_ocr", spy_ocr)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    app = create_app(data_dir=tmp_path / "app_data")
+    client = app.test_client()
+    assert (
+        client.post(
+            "/api/settings",
+            json={
+                "attendance_path": str(att_xlsx),
+                "referral_path": str(ref_xlsx),
+                "tram_root": str(tram_root),
+                "output_dir": str(out_dir),
+            },
+        ).status_code
+        == 200
+    )
+
+    r = client.post(
+        "/api/generate",
+        json={
+            "date": "2026-12-10",
+            "save_to_server": True,
+            "estates": [
+                {
+                    "estate_english": "Po Lam Estate",
+                    "estate_prefix": "PL",
+                    "tree_ids": ["PL-T0011", "PL-T0030", "PL-T0031", "PL-T0051", "PL-T0053", "PL-T0054"],
+                    "save_mode": "normal",
+                },
+                {
+                    "estate_english": "Tsui Lam Estate",
+                    "estate_prefix": "TLM",
+                    "tree_ids": ["TLM-T0101", "TLM-T0102"],
+                    "save_mode": "normal",
+                },
+            ],
+        },
+    )
+    assert r.status_code == 200
+    job_id = r.get_json()["job_id"]
+    for _ in range(40):
+        jr = client.get(f"/api/jobs/{job_id}").get_json()
+        if jr["status"] in ("done", "error"):
+            break
+        time.sleep(0.1)
+    assert jr["status"] == "done"
+
+    pl_res = next(x for x in jr["results"] if x["estate_english"] == "Po Lam Estate")
+    tlm_res = next(x for x in jr["results"] if x["estate_english"] == "Tsui Lam Estate")
+
+    # Po Lam: 6 trees in report, 2 missing_in_tram skipped cleanly -> 0 missing_in_pdf false alarms, 4 red arrows!
+    assert pl_res["tree_count"] == 6
+    assert set(pl_res["missing_in_tram"]) == {"PL-T0053", "PL-T0054"}
+    assert pl_res["missing_in_pdf"] == []
+    with zipfile.ZipFile(out_dir / pl_res["filename"]) as zf:
+        doc_xml = etree.fromstring(zf.read("word/document.xml"))
+        tbls = doc_xml.xpath("//w:body/w:tbl", namespaces=NS)
+        assert len(tbls[1].xpath("w:tr", namespaces=NS)) == 7  # 1 header + 6 trees
+        assert len(tbls[2].xpath(".//wps:wsp", namespaces=NS)) == 4  # 4 arrows == 4 TRAM trees!
+
+    # Tsui Lam: all 2 trees missing_in_tram -> 0 futile OCR calls, 0 missing_in_pdf warnings, 0 arrows!
+    assert tlm_res["tree_count"] == 2
+    assert set(tlm_res["missing_in_tram"]) == {"TLM-T0101", "TLM-T0102"}
+    assert tlm_res["missing_in_pdf"] == []
+    assert ocr_spy["calls"] == 0
+

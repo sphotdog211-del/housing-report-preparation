@@ -121,11 +121,11 @@ def _get_rapidocr() -> Any:
                         params={
                             "Global.use_cls": False,
                             "Global.log_level": "error",
-                            "Det.limit_side_len": 1280,
+                            "Det.limit_side_len": 1600,
                             "Det.limit_type": "max",
-                            "Det.thresh": 0.25,
-                            "Det.box_thresh": 0.40,
-                            "Det.unclip_ratio": 1.8,
+                            "Det.thresh": 0.20,
+                            "Det.box_thresh": 0.32,
+                            "Det.unclip_ratio": 1.6,
                             "EngineConfig.onnxruntime.enable_cpu_mem_arena": True,
                         }
                     )
@@ -133,11 +133,11 @@ def _get_rapidocr() -> Any:
                     from rapidocr_onnxruntime import RapidOCR
 
                     _RAPIDOCR_ENGINE = RapidOCR(
-                        det_limit_side_len=1280,
+                        det_limit_side_len=1600,
                         det_limit_type="max",
-                        det_db_thresh=0.25,
-                        det_db_box_thresh=0.40,
-                        det_db_unclip_ratio=1.8,
+                        det_db_thresh=0.20,
+                        det_db_box_thresh=0.32,
+                        det_db_unclip_ratio=1.6,
                         use_angle_cls=False,
                     )
     return _RAPIDOCR_ENGINE
@@ -355,7 +355,7 @@ def _normalize_ocr_tree_token(raw: str) -> str:
     - 'C-CO-T0025'  -> 'CO-T0025'   (leader-line stub on left)
     - 'HAHQ-T031-'  -> 'HAHQ-T031'  (leader-line stub on right)
     """
-    cleaned = re.sub(r"[\s_|:\\.,;~]+", "-", (raw or "").strip().upper())
+    cleaned = re.sub(r"[\s_|:\\.,;~—–−→←↔·•+*=]+", "-", (raw or "").strip().upper())
     s = re.sub(r"[^A-Z0-9/\-]", "", cleaned)
     s = re.sub(r"-{2,}", "-", s).strip("-")
     if not s:
@@ -569,22 +569,78 @@ def _all_targets_found_on_main_map(
     return all(_match_tree_in_labels(tid, main_labels, allow_fuzzy_prefix=True) is not None for tid in targets)
 
 
+_OCR_DIGIT_UNIT = r"(?:[0-9]|(?![OILSBQD][A-Za-z])[OILSBQD]|[OILSBQD](?=[OILSBQD][0-9]))"
+EMBEDDED_TREE_TOKEN_RE = re.compile(
+    rf"(?:[A-Z0-9]{{1,6}}(?:/[A-Z0-9]{{1,5}})?\s*[-_:|]\s*[TA1IL7/]?\s*{_OCR_DIGIT_UNIT}{{3,5}}"
+    rf"|[A-Z]{{2,6}}T{_OCR_DIGIT_UNIT}{{3,5}}"
+    rf"|(?<![A-Z0-9])[TA]{_OCR_DIGIT_UNIT}{{3,5}})",
+    re.IGNORECASE,
+)
+
+
+def _split_compound_ocr_detection(
+    raw_txt: str,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+) -> list[tuple[str, float, float, float, float]]:
+    """Split glued multi-tree or landmark-attached OCR strings into individual proportionally-sliced boxes.
+
+    Recovers real CAD collisions such as:
+    - 'KYE-T0081KYE-T0109'      -> [('KYE-T0081', left_half), ('KYE-T0109', right_half)]
+    - 'KYE-T0220 KYE-T0105'     -> [('KYE-T0220', left_half), ('KYE-T0105', right_half)]
+    - 'LYM-T1549LYM-T1550'      -> [('LYM-T1549', left_half), ('LYM-T1550', right_half)]
+    - 'KYE-T0106Football Field' -> [('KYE-T0106', left_39pct)]
+    """
+    pre = re.sub(r"[—–−→←↔]+", "-", raw_txt)
+    matches = list(EMBEDDED_TREE_TOKEN_RE.finditer(pre))
+    total_len = max(len(pre), 1)
+    w = x1 - x0
+
+    if len(matches) >= 2:
+        out: list[tuple[str, float, float, float, float]] = []
+        for m in matches:
+            sx0 = x0 + (m.start() / total_len) * w
+            sx1 = x0 + (m.end() / total_len) * w
+            if sx1 > sx0:
+                out.append((m.group(0).strip(), sx0, y0, sx1, y1))
+        if out:
+            return out
+
+    if len(matches) == 1:
+        m = matches[0]
+        span_len = m.end() - m.start()
+        # Trim trailing/leading glued landmark words (e.g. 'KYE-T0106Football Field', 'E-TQ087Court', '+ KYE-T0097')
+        rest = (pre[: m.start()] + pre[m.end() :]).strip()
+        if span_len < total_len and len(rest) >= 2 and re.search(r"[A-Za-z\u4e00-\u9fff]", rest):
+            sx0 = x0 + (m.start() / total_len) * w
+            sx1 = x0 + (m.end() / total_len) * w
+            if sx1 > sx0:
+                return [(m.group(0).strip(), sx0, y0, sx1, y1)]
+
+    return [(raw_txt, x0, y0, x1, y1)]
+
+
+def _icon_stripped_variants(norm_txt: str) -> list[str]:
+    """Emit clean variants when a tree crown symbol ('O'/'0'/'Q'/'I'/'1') glues onto the start of an estate prefix."""
+    variants = [norm_txt]
+    m = re.match(r"^[0OQ1I]{1,2}([A-Z]{2,5}-[TA]\d{2,5})$", norm_txt)
+    if m and m.group(1) not in variants:
+        variants.append(m.group(1))
+    return variants
+
+
 def _extract_region_labels_from_rapidocr(
     res: list[tuple[Any, str, float]],
     clip: pymupdf.Rect,
     scale: float,
 ) -> list[tuple[str, pymupdf.Rect]]:
-    """Convert raw RapidOCR tile detections into PDF-space tree labels, rejoining fragments split by CAD lines.
-
-    When a thick black building outline or road kerb cuts vertically/diagonally across a Tree ID (e.g.
-    `STA-T0195` split into `'STA-T01'` + `'195'`, or `KNM-T0201` split into `'KNM-'` + `'0201'`), this
-    rejoins horizontally adjacent/overlapping fragments on the same baseline and suppresses the truncated
-    left half so `'STA-T01'` cannot masquerade as a false `STA-T0001`.
-    """
+    """Convert raw RapidOCR tile detections into PDF-space tree labels, handling both split & glued CAD boxes."""
     parsed: list[dict[str, Any]] = []
     for box, raw_txt, score in res:
         sc = float(score) if score is not None else 1.0
-        if sc < 0.38:
+        if sc < 0.35:
             continue
         txt = str(raw_txt or "").strip()
         if not txt:
@@ -593,22 +649,25 @@ def _extract_region_labels_from_rapidocr(
         ys = [float(pt[1]) for pt in box]
         if not xs or not ys:
             continue
-        x0, x1 = min(xs), max(xs)
-        y0, y1 = min(ys), max(ys)
-        if x1 <= x0 or y1 <= y0:
+        bx0, bx1 = min(xs), max(xs)
+        by0, by1 = min(ys), max(ys)
+        if bx1 <= bx0 or by1 <= by0:
             continue
-        parsed.append(
-            {
-                "txt": txt,
-                "x0": x0,
-                "y0": y0,
-                "x1": x1,
-                "y1": y1,
-                "cx": (x0 + x1) / 2.0,
-                "cy": (y0 + y1) / 2.0,
-                "h": y1 - y0,
-            }
-        )
+        for sub_txt, x0, y0, x1, y1 in _split_compound_ocr_detection(txt, bx0, by0, bx1, by1):
+            if x1 <= x0 or y1 <= y0:
+                continue
+            parsed.append(
+                {
+                    "txt": sub_txt,
+                    "x0": x0,
+                    "y0": y0,
+                    "x1": x1,
+                    "y1": y1,
+                    "cx": (x0 + x1) / 2.0,
+                    "cy": (y0 + y1) / 2.0,
+                    "h": y1 - y0,
+                }
+            )
 
     suppressed_indices: set[int] = set()
     joined_items: list[tuple[str, pymupdf.Rect]] = []
@@ -645,8 +704,6 @@ def _extract_region_labels_from_rapidocr(
                 continue
 
             cands: list[str] = [f"{left}{right}"]
-            # Overlap-deduplicated join when detection boxes slightly overlap across the shared character
-            # (e.g. 'STA-T01' [x1=95] + '195' [x0=87] -> 'STA-T0195')
             if gap < 0.15 * max_h:
                 if len(left) >= 1 and len(right) >= 2 and left[-1].upper() == right[0].upper():
                     cands.insert(0, f"{left}{right[1:]}")
@@ -667,13 +724,12 @@ def _extract_region_labels_from_rapidocr(
                 if len(raw_cand) > 13:
                     continue
                 norm_c = _normalize_ocr_tree_token(raw_cand)
-                if norm_c and norm_c not in seen_cands and _is_likely_tree_label(norm_c):
-                    seen_cands.add(norm_c)
-                    joined_items.append((norm_c, urect))
-                    matched_valid = True
+                for var_c in _icon_stripped_variants(norm_c):
+                    if var_c and var_c not in seen_cands and _is_likely_tree_label(var_c):
+                        seen_cands.add(var_c)
+                        joined_items.append((var_c, urect))
+                        matched_valid = True
 
-            # If right fragment is a pure-digit continuation (e.g. '195' right after 'STA-T01'),
-            # suppress the truncated left fragment 'STA-T01' so it never misfires as 'STA-T0001'.
             if matched_valid and re.match(r"^[0-9OILSBQD]{1,4}$", right.upper()):
                 suppressed_indices.add(i)
 
@@ -688,25 +744,39 @@ def _extract_region_labels_from_rapidocr(
         py0 = clip.y0 + it["y0"] / scale
         px1 = clip.x0 + it["x1"] / scale
         py1 = clip.y0 + it["y1"] / scale
-        region_items.append((norm_txt, pymupdf.Rect(px0, py0, px1, py1)))
+        prect = pymupdf.Rect(px0, py0, px1, py1)
+        for var_txt in _icon_stripped_variants(norm_txt):
+            if SUFFIX_RE.search(var_txt):
+                region_items.append((var_txt, prect))
 
     region_items.extend(joined_items)
     return region_items
+
+
+def _enhance_ocg_isolated_array(arr: Any) -> Any:
+    """Boost faint silver-gray (e.g. Po Lam RGB 186) or bright yellow/cyan CAD strokes on an isolated white OCG canvas."""
+    min_ch = arr.min(axis=2)
+    stretched = np.minimum(
+        min_ch,
+        np.clip((min_ch.astype(np.float32) - 252.0) * 2.2 + 252.0, 0.0, 255.0).astype(np.uint8),
+    )
+    return np.stack((stretched, stretched, stretched), axis=2)
 
 
 def _run_rapidocr_tiled_pass(
     page: pymupdf.Page,
     engine: Any,
     *,
-    target_long_edge: float = 5200.0,
+    target_long_edge: float = 5800.0,
     cols_land: int = 4,
     rows_land: int = 3,
     overlap: float = 0.10,
+    ocg_isolated: bool = False,
     tile_progress_cb: Callable[[int, int], None] | None = None,
     tiles_out: dict[str, list[tuple[str, pymupdf.Rect]]] | None = None,
     stop_targets: list[str] | None = None,
 ) -> list[tuple[str, pymupdf.Rect]]:
-    """Run regional high-resolution RapidOCR across a CAD map page (4x3 = 12 regions, main-map center first).
+    """Run regional high-resolution RapidOCR across a CAD map page (main-map center first).
 
     Supports incremental per-region caching (`tiles_out`) and region-level early stopping (`stop_targets`)
     so pages stop scanning the moment all remaining target Tree IDs are located.
@@ -714,7 +784,7 @@ def _run_rapidocr_tiled_pass(
     if np is None:
         return []
     prect = page.rect
-    scale = min(max(target_long_edge / max(prect.width, prect.height, 1.0), 3.6), 7.0)
+    scale = min(max(target_long_edge / max(prect.width, prect.height, 1.0), 3.8), 9.0)
     cols = cols_land if prect.width >= prect.height else rows_land
     rows = rows_land if prect.width >= prect.height else cols_land
     total_tiles = rows * cols
@@ -771,14 +841,16 @@ def _run_rapidocr_tiled_pass(
         pix = page.get_pixmap(clip=clip, matrix=pymupdf.Matrix(scale, scale), annots=False, alpha=False)
         arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
 
-        # Fast blank-region skip (<1ms when OCG tree-number layer is isolated)
-        if int(np.count_nonzero(arr < 235)) < 40:
+        # Fast blank-region skip (<1ms; checks < 250 so faint silver-gray [186..242] or yellow OCG ink is never skipped!)
+        if int(np.count_nonzero(arr < 250)) < 25:
             if tiles_out is not None:
                 tiles_out[tkey] = []
             continue
 
+        ocr_arr = _enhance_ocg_isolated_array(arr) if ocg_isolated else arr
+
         try:
-            res = _invoke_rapidocr(engine, arr)
+            res = _invoke_rapidocr(engine, ocr_arr)
         except Exception:
             continue
         if not res:
@@ -810,7 +882,6 @@ def _run_tiled_ocr_pass(
 ) -> list[tuple[str, pymupdf.Rect]]:
     """Tesseract CLI regional OCR fallback pass (main-map center first, with region-level early stop)."""
     prect = page.rect
-    # Render at high resolution so tiny CAD tree labels (~6-9pt) become ~25-40px tall
     scale = min(max(4800.0 / max(prect.width, prect.height, 1.0), 3.0), 5.0)
     cols = 4 if prect.width >= prect.height else 3
     rows = 3 if prect.width >= prect.height else 4
@@ -862,7 +933,6 @@ def _run_tiled_ocr_pass(
             if w <= 0 or h <= 0:
                 continue
 
-            # Map tile pixel coords back to PDF page points
             px0 = clip.x0 + left / scale
             py0 = clip.y0 + top / scale
             px1 = clip.x0 + (left + w) / scale
@@ -870,7 +940,6 @@ def _run_tiled_ocr_pass(
             cx = (px0 + px1) / 2.0
             cy = (py0 + py1) / 2.0
 
-            # Deduplicate detections in overlapping tile margins
             dup = False
             for stxt, scx, scy in seen_boxes:
                 if stxt == norm_txt and abs(cx - scx) < 12.0 and abs(cy - scy) < 12.0:
@@ -892,19 +961,23 @@ def _extract_page_labels_ocr(
     *,
     target_tree_ids: list[str] | None = None,
     tile_progress_cb: Callable[[int, int], None] | None = None,
+    high_zoom: bool = False,
 ) -> list[tuple[str, pymupdf.Rect]]:
     """Run regional CAD-aware OCR (OCG layer isolation + RapidOCR, or Tesseract fallback).
 
-    Uses incremental per-region disk caching + main-map-first region ordering + mid-page early stop:
-    as soon as the requested `target_tree_ids` are located in the first few regions, remaining regions
-    are skipped immediately, and any future query for other regions resumes seamlessly from the cache.
+    - Standard pass (`high_zoom=False`): `4x3` regions @ `5800 px` long edge (~1595 px/tile, 0 downscaling).
+    - High-Zoom rescue pass (`high_zoom=True`): `6x4` regions @ `8800 px` long edge for mega-dense 1,500+ tree
+      plans (e.g. Lei Yue Mun) or ultra-thin hairline labels (e.g. Ko Yee), invoked ONLY if TRAM-verified trees
+      remain unfound after the standard pass across all sheets.
     """
     use_rapid = _is_rapidocr_available()
-    engine_tag = "v5_rapid" if use_rapid else "v5_tess"
+    engine_tag = "v6_rapid" if use_rapid else "v6_tess"
     cache_file = _ocr_cache_path(pdf_path, page_index, engine_tag=engine_tag)
 
     cached_mode = ""
     cached_tiles: dict[str, list[tuple[str, pymupdf.Rect]]] = {}
+    cached_zoom_tiles: dict[str, list[tuple[str, pymupdf.Rect]]] = {}
+    cached_labels: list[tuple[str, pymupdf.Rect]] = []
 
     if cache_file.is_file():
         try:
@@ -916,27 +989,38 @@ def _extract_page_labels_ocr(
                     cached_mode = str(cached.get("mode") or "")
                     total_expected = int(cached.get("total_tiles") or 12)
                     is_complete = bool(cached.get("complete")) or len(cached["tiles"]) >= total_expected
-                    cached_labels: list[tuple[str, pymupdf.Rect]] = []
                     for k, raw_list in cached["tiles"].items():
                         if isinstance(raw_list, list):
                             tlist = [(it["t"], pymupdf.Rect(*it["r"])) for it in raw_list]
                             cached_tiles[str(k)] = tlist
                             cached_labels = _merge_dedup_labels(cached_labels, tlist)
-                    if cached_labels and (
-                        is_complete or _all_targets_found_on_main_map(target_tree_ids, cached_labels)
-                    ):
+                    if isinstance(cached.get("zoom_tiles"), dict):
+                        for k, raw_list in cached["zoom_tiles"].items():
+                            if isinstance(raw_list, list):
+                                zlist = [(it["t"], pymupdf.Rect(*it["r"])) for it in raw_list]
+                                cached_zoom_tiles[str(k)] = zlist
+                                cached_labels = _merge_dedup_labels(cached_labels, zlist)
+                    zoom_complete = bool(cached.get("zoom_complete")) or len(cached_zoom_tiles) >= 24
+                    if cached_labels and _all_targets_found_on_main_map(target_tree_ids, cached_labels):
+                        return cached_labels
+                    if cached_labels and not high_zoom and is_complete:
+                        return cached_labels
+                    if cached_labels and high_zoom and zoom_complete:
                         return cached_labels
                 elif isinstance(cached.get("items"), list) and len(cached["items"]) > 0:
                     return [(item["t"], pymupdf.Rect(*item["r"])) for item in cached["items"]]
         except Exception:
             cached_mode = ""
             cached_tiles = {}
+            cached_zoom_tiles = {}
+            cached_labels = []
 
     doc = page.parent
     ocg_keep = _find_tree_label_ocg_indices(doc) if doc is not None else []
-    found: list[tuple[str, pymupdf.Rect]] = []
-    active_mode = ""
-    active_tiles: dict[str, list[tuple[str, pymupdf.Rect]]] = {}
+    found: list[tuple[str, pymupdf.Rect]] = list(cached_labels)
+    active_mode = cached_mode
+    active_tiles: dict[str, list[tuple[str, pymupdf.Rect]]] = dict(cached_tiles)
+    active_zoom_tiles: dict[str, list[tuple[str, pymupdf.Rect]]] = dict(cached_zoom_tiles)
     total_tiles = 12
 
     if use_rapid:
@@ -944,43 +1028,95 @@ def _extract_page_labels_ocr(
         if engine is None:
             return []
 
-        # Pass 1 (Fastest & cleanest): If CAD PDF has dedicated Tree Number / Tree Text OCG layer(s),
-        # scan ONLY that isolated layer region-by-region (blank regions skip in <1ms; early-stops on match).
-        if ocg_keep and doc is not None and cached_mode != "full":
-            ocg_tiles = dict(cached_tiles) if cached_mode == "ocg" else {}
-            with _isolate_ocg_layers(doc, ocg_keep) as isolated:
-                if isolated:
-                    found = _run_rapidocr_tiled_pass(
+        if not high_zoom:
+            # Standard 4x3 pass @ 5800 px long edge
+            active_mode = ""
+            if ocg_keep and doc is not None and cached_mode != "full":
+                ocg_tiles = dict(cached_tiles) if cached_mode == "ocg" else {}
+                with _isolate_ocg_layers(doc, ocg_keep) as isolated:
+                    if isolated:
+                        ocg_found = _run_rapidocr_tiled_pass(
+                            page,
+                            engine,
+                            target_long_edge=5800.0,
+                            cols_land=4,
+                            rows_land=3,
+                            ocg_isolated=True,
+                            tile_progress_cb=tile_progress_cb,
+                            tiles_out=ocg_tiles,
+                            stop_targets=target_tree_ids,
+                        )
+                        found = _merge_dedup_labels(found, ocg_found)
+                likely_cnt = sum(1 for t, _ in found if _is_likely_tree_label(t))
+                if _all_targets_found_on_main_map(target_tree_ids, found) or likely_cnt >= 8:
+                    active_mode = "ocg"
+                    active_tiles = ocg_tiles
+
+            if not active_mode:
+                full_tiles = dict(cached_tiles) if cached_mode == "full" else {}
+                full_pass = _run_rapidocr_tiled_pass(
+                    page,
+                    engine,
+                    target_long_edge=5800.0,
+                    cols_land=4,
+                    rows_land=3,
+                    ocg_isolated=False,
+                    tile_progress_cb=tile_progress_cb,
+                    tiles_out=full_tiles,
+                    stop_targets=target_tree_ids,
+                )
+                found = _merge_dedup_labels(found, full_pass)
+                active_mode = "full"
+                active_tiles = full_tiles
+        else:
+            # High-Zoom 6x4 rescue pass @ 8800 px long edge (for mega-dense 1,500-tree plans / hairline text)
+            if not active_mode:
+                active_mode = "ocg" if (ocg_keep and doc is not None) else "full"
+            if active_mode == "ocg" and ocg_keep and doc is not None:
+                with _isolate_ocg_layers(doc, ocg_keep) as isolated:
+                    if isolated:
+                        z_found = _run_rapidocr_tiled_pass(
+                            page,
+                            engine,
+                            target_long_edge=8800.0,
+                            cols_land=6,
+                            rows_land=4,
+                            ocg_isolated=True,
+                            tile_progress_cb=tile_progress_cb,
+                            tiles_out=active_zoom_tiles,
+                            stop_targets=target_tree_ids,
+                        )
+                        found = _merge_dedup_labels(found, z_found)
+                # If isolated OCG still missed targets on a hybrid map, also check full un-isolated 6x4!
+                if not _all_targets_found_on_main_map(target_tree_ids, found):
+                    full_z_tiles: dict[str, list[tuple[str, pymupdf.Rect]]] = {}
+                    z_full = _run_rapidocr_tiled_pass(
                         page,
                         engine,
-                        target_long_edge=5200.0,
-                        cols_land=4,
-                        rows_land=3,
+                        target_long_edge=8800.0,
+                        cols_land=6,
+                        rows_land=4,
+                        ocg_isolated=False,
                         tile_progress_cb=tile_progress_cb,
-                        tiles_out=ocg_tiles,
+                        tiles_out=full_z_tiles,
                         stop_targets=target_tree_ids,
                     )
-            likely_cnt = sum(1 for t, _ in found if _is_likely_tree_label(t))
-            if _all_targets_found_on_main_map(target_tree_ids, found) or likely_cnt >= 8:
-                active_mode = "ocg"
-                active_tiles = ocg_tiles
-
-        # Pass 2 (Fallback ONLY if PDF had no OCG tree-number layer, or all 12 OCG regions were empty):
-        if not active_mode:
-            full_tiles = dict(cached_tiles) if cached_mode == "full" else {}
-            full_pass = _run_rapidocr_tiled_pass(
-                page,
-                engine,
-                target_long_edge=5200.0,
-                cols_land=4,
-                rows_land=3,
-                tile_progress_cb=tile_progress_cb,
-                tiles_out=full_tiles,
-                stop_targets=target_tree_ids,
-            )
-            found = _merge_dedup_labels(found, full_pass)
-            active_mode = "full"
-            active_tiles = full_tiles
+                    found = _merge_dedup_labels(found, z_full)
+                    for zk, zv in full_z_tiles.items():
+                        active_zoom_tiles[zk] = _merge_dedup_labels(active_zoom_tiles.get(zk, []), zv)
+            else:
+                z_found = _run_rapidocr_tiled_pass(
+                    page,
+                    engine,
+                    target_long_edge=8800.0,
+                    cols_land=6,
+                    rows_land=4,
+                    ocg_isolated=False,
+                    tile_progress_cb=tile_progress_cb,
+                    tiles_out=active_zoom_tiles,
+                    stop_targets=target_tree_ids,
+                )
+                found = _merge_dedup_labels(found, z_found)
     else:
         cmd, off_path = _find_tesseract_bin()
         if cmd is None:
@@ -1024,9 +1160,9 @@ def _extract_page_labels_ocr(
     # Only cache non-empty results so transient OCR errors never poison future runs
     if found:
         try:
-            if active_tiles:
+            if active_tiles or active_zoom_tiles:
                 payload: Any = {
-                    "mode": active_mode,
+                    "mode": active_mode or "full",
                     "total_tiles": total_tiles,
                     "complete": len(active_tiles) >= total_tiles,
                     "tiles": {
@@ -1037,6 +1173,15 @@ def _extract_page_labels_ocr(
                         for k, v in active_tiles.items()
                     },
                 }
+                if active_zoom_tiles:
+                    payload["zoom_complete"] = len(active_zoom_tiles) >= 24
+                    payload["zoom_tiles"] = {
+                        k: [
+                            {"t": t, "r": [round(r.x0, 2), round(r.y0, 2), round(r.x1, 2), round(r.y1, 2)]}
+                            for t, r in v
+                        ]
+                        for k, v in active_zoom_tiles.items()
+                    }
             else:
                 payload = [{"t": t, "r": [r.x0, r.y0, r.x1, r.y1]} for t, r in found]
             cache_file.write_text(
@@ -1175,26 +1320,72 @@ def _is_vertical_table_column(hits: dict[str, pymupdf.Rect]) -> bool:
 
 
 def _collect_vector_word_labels(page: pymupdf.Page) -> list[tuple[str, pymupdf.Rect]]:
-    """Extract tree labels from selectable PDF text words, rejoining split hyphenated tokens on the same line."""
+    """Extract tree labels from selectable PDF text words, rejoining spatially adjacent split tokens on the same baseline."""
     raw_words = page.get_text("words") or []
     labels: list[tuple[str, pymupdf.Rect]] = []
-    for idx, w in enumerate(raw_words):
+    word_items: list[tuple[str, pymupdf.Rect]] = []
+
+    def _emit_token(token: str, rect: pymupdf.Rect) -> None:
+        clean = token.strip()
+        if not clean:
+            return
+        if SUFFIX_RE.search(clean):
+            labels.append((clean, rect))
+        for sub_txt, sx0, sy0, sx1, sy1 in _split_compound_ocr_detection(
+            clean, rect.x0, rect.y0, rect.x1, rect.y1
+        ):
+            srect = pymupdf.Rect(sx0, sy0, sx1, sy1)
+            norm = _normalize_ocr_tree_token(sub_txt)
+            if norm and SUFFIX_RE.search(norm) and norm != clean:
+                labels.append((norm, srect))
+
+    for w in raw_words:
         txt = (w[4] or "").strip()
         if not txt:
             continue
         rect = pymupdf.Rect(w[0], w[1], w[2], w[3])
-        if SUFFIX_RE.search(txt):
-            labels.append((txt, rect))
-        # Rejoin split tokens like 'STA-' + 'T0006' or 'H/PMG' + '-T0007'
-        if idx + 1 < len(raw_words):
-            nxt = raw_words[idx + 1]
-            nxt_txt = (nxt[4] or "").strip()
-            same_line = len(w) >= 7 and len(nxt) >= 7 and w[5] == nxt[5] and w[6] == nxt[6]
-            if same_line and nxt_txt and (txt.endswith("-") or nxt_txt.startswith("-")):
-                joined = f"{txt}{nxt_txt}"
-                if SUFFIX_RE.search(joined):
-                    labels.append((joined, rect | pymupdf.Rect(nxt[0], nxt[1], nxt[2], nxt[3])))
-    return labels
+        _emit_token(txt, rect)
+        word_items.append((txt, rect))
+
+    if len(word_items) < 2:
+        return _merge_dedup_labels([], labels)
+
+    # Sort spatially by Y baseline bucket then X so CAD PDFs that emit separate BT..ET blocks still rejoin
+    # (e.g. 'STA-' + 'T0006', 'LYM-T' + '1549', or 'LYM' + '-' + 'T1549')
+    heights = sorted(max(r.height, 0.5) for _, r in word_items)
+    med_h = max(2.0, heights[len(heights) // 2])
+    ordered = sorted(
+        word_items,
+        key=lambda kv: (round(((kv[1].y0 + kv[1].y1) * 0.5) / max(med_h * 0.65, 1.5)), kv[1].x0),
+    )
+    n_words = len(ordered)
+    for i in range(n_words - 1):
+        t1, r1 = ordered[i]
+        cy1 = (r1.y0 + r1.y1) * 0.5
+        for j in range(i + 1, min(n_words, i + 5)):
+            t2, r2 = ordered[j]
+            max_h = max(r1.height, r2.height, 1.5)
+            cy2 = (r2.y0 + r2.y1) * 0.5
+            if abs(cy1 - cy2) > max_h * 0.55:
+                continue
+            gap = r2.x0 - r1.x1
+            if gap < -max_h * 0.5 or gap > max_h * 1.15:
+                if gap > max_h * 1.15:
+                    break
+                continue
+            joined2 = f"{t1}{t2}"
+            u2 = r1 | r2
+            _emit_token(joined2, u2)
+            # Also try 3-part splits like 'LYM' + '-' + 'T1549'
+            if t2 in ("-", "–", "—", "/") and j + 1 < min(n_words, i + 6):
+                t3, r3 = ordered[j + 1]
+                cy3 = (r3.y0 + r3.y1) * 0.5
+                gap23 = r3.x0 - r2.x1
+                if abs(cy1 - cy3) <= max_h * 0.55 and -max_h * 0.5 <= gap23 <= max_h * 1.15:
+                    _emit_token(f"{t1}{t2}{t3}", u2 | r3)
+            break
+
+    return _merge_dedup_labels([], labels)
 
 
 def _extract_page_labels_with_meta(
@@ -1204,13 +1395,15 @@ def _extract_page_labels_with_meta(
     target_tree_ids: list[str] | None = None,
     *,
     allow_ocr: bool = True,
+    high_zoom: bool = False,
     tile_progress_cb: Callable[[int, int], None] | None = None,
 ) -> tuple[list[tuple[str, pymupdf.Rect]], bool, bool, dict[str, int | bool]]:
     """Extract (label_text, rect) from AutoCAD SHX annotations, vector words, or OCR fallback.
 
     Returns (labels, has_shx_annots, used_ocr, stats).
     When allow_ocr=False, performs only the instant (<0.05s) SHX + vector text check
-    and sets stats['needs_ocr']=True if the page lacks dense native tree labels.
+    and sets stats['needs_ocr']=True whenever any target tree remains unfound (or when no
+    targets are specified and the page lacks dense native tree labels).
     """
     targets = target_tree_ids or []
 
@@ -1218,39 +1411,73 @@ def _extract_page_labels_with_meta(
     shx_labels: list[tuple[str, pymupdf.Rect]] = []
     for annot in page.annots() or []:
         content = (annot.info.get("content") or "").strip()
-        if content and SUFFIX_RE.search(content):
-            shx_labels.append((content, pymupdf.Rect(annot.rect)))
+        if not content:
+            continue
+        arect = pymupdf.Rect(annot.rect)
+        if SUFFIX_RE.search(content):
+            shx_labels.append((content, arect))
+        for sub_txt, sx0, sy0, sx1, sy1 in _split_compound_ocr_detection(
+            content, arect.x0, arect.y0, arect.x1, arect.y1
+        ):
+            srect = pymupdf.Rect(sx0, sy0, sx1, sy1)
+            norm = _normalize_ocr_tree_token(sub_txt)
+            if norm and SUFFIX_RE.search(norm) and norm != content:
+                shx_labels.append((norm, srect))
+    shx_labels = _merge_dedup_labels([], shx_labels)
     shx_likely = sum(1 for t, _ in shx_labels if _is_likely_tree_label(t))
     shx_all_hit = bool(targets) and all(_match_tree_in_labels(tid, shx_labels) is not None for tid in targets)
-    if shx_all_hit or shx_likely >= 20:
+    if shx_all_hit or (not targets and shx_likely >= 20):
         return (
             shx_labels,
             True,
             False,
-            {"shx": len(shx_labels), "text": 0, "ocr": 0, "ocr_ran": False, "needs_ocr": False},
+            {
+                "shx": len(shx_labels),
+                "text": 0,
+                "ocr": 0,
+                "ocr_ran": False,
+                "needs_ocr": False,
+                "native_likely": shx_likely,
+            },
         )
 
     # 2. Regular PDF text words (if CAD map uses TrueType text instead of SHX)
     text_labels = _collect_vector_word_labels(page)
     text_likely = sum(1 for t, _ in text_labels if _is_likely_tree_label(t))
-    text_all_hit = bool(targets) and all(_match_tree_in_labels(tid, text_labels) is not None for tid in targets)
-    if text_all_hit or text_likely >= 20:
+    native_labels = shx_labels + text_labels
+    native_likely = max(shx_likely, text_likely)
+    native_all_hit = bool(targets) and all(_match_tree_in_labels(tid, native_labels) is not None for tid in targets)
+    if native_all_hit or (not targets and text_likely >= 20):
         return (
-            text_labels,
+            native_labels if shx_labels else text_labels,
+            bool(shx_labels),
             False,
-            False,
-            {"shx": len(shx_labels), "text": len(text_labels), "ocr": 0, "ocr_ran": False, "needs_ocr": False},
+            {
+                "shx": len(shx_labels),
+                "text": len(text_labels),
+                "ocr": 0,
+                "ocr_ran": False,
+                "needs_ocr": False,
+                "native_likely": native_likely,
+            },
         )
 
     if not allow_ocr:
         return (
-            shx_labels + text_labels,
+            native_labels,
+            bool(shx_labels),
             False,
-            False,
-            {"shx": len(shx_labels), "text": len(text_labels), "ocr": 0, "ocr_ran": False, "needs_ocr": True},
+            {
+                "shx": len(shx_labels),
+                "text": len(text_labels),
+                "ocr": 0,
+                "ocr_ran": False,
+                "needs_ocr": True,
+                "native_likely": native_likely,
+            },
         )
 
-    # 3. Fast single-pass CAD-aware OCR fallback (OCG isolation + RapidOCR / Tesseract fallback)
+    # 3. Fast CAD-aware OCR fallback (OCG isolation + RapidOCR / Tesseract fallback, optional high_zoom rescue)
     try:
         ocr_labels = _extract_page_labels_ocr(
             pdf_path,
@@ -1258,16 +1485,33 @@ def _extract_page_labels_with_meta(
             page_index,
             target_tree_ids=targets,
             tile_progress_cb=tile_progress_cb,
+            high_zoom=high_zoom,
         )
     except TypeError:
-        # Compatibility for monkeypatched 3-arg stubs in tests
-        ocr_labels = _extract_page_labels_ocr(pdf_path, page, page_index)
-    combined = shx_labels + text_labels + ocr_labels
+        try:
+            ocr_labels = _extract_page_labels_ocr(
+                pdf_path,
+                page,
+                page_index,
+                target_tree_ids=targets,
+                tile_progress_cb=tile_progress_cb,
+            )
+        except TypeError:
+            # Compatibility for monkeypatched 3-arg stubs in tests
+            ocr_labels = _extract_page_labels_ocr(pdf_path, page, page_index)
+    combined = native_labels + ocr_labels
     return (
         combined,
-        False,
+        bool(shx_labels),
         True,
-        {"shx": len(shx_labels), "text": len(text_labels), "ocr": len(ocr_labels), "ocr_ran": True, "needs_ocr": False},
+        {
+            "shx": len(shx_labels),
+            "text": len(text_labels),
+            "ocr": len(ocr_labels),
+            "ocr_ran": True,
+            "needs_ocr": False,
+            "native_likely": native_likely,
+        },
     )
 
 
@@ -1486,7 +1730,7 @@ def _can_merge_clusters(
 
     # Outlier protection (e.g. KNM-T0237 vs tight group KNM-T0201..T0204):
     # Do not ruin a tightly-packed cluster's zoom level just to swallow a distant outlier!
-    min_outlier_floor = max(med_h * 5.0, 40.0)
+    min_outlier_floor = max(med_h * 6.4, 54.0)
     if len(ca) >= 2 and len(cb) == 1:
         if d_gap > max(_cluster_internal_max_nn(ca) * 2.35, min_outlier_floor):
             return False
@@ -1717,21 +1961,28 @@ def extract_location_plans(
     ocr_engine_label = "RapidOCR" if ocr_status.get("engine") == "rapidocr" else "OCR"
 
     # Filter out obvious non-map report/inventory PDFs by filename
+    all_existing_pdfs = [p for p in pdf_paths if p.is_file()]
     candidate_pdfs: list[Path] = []
     skipped_by_name: list[str] = []
-    for p in pdf_paths:
-        if not p.is_file():
-            continue
+    for p in all_existing_pdfs:
         if _is_non_plan_pdf_name(p):
             skipped_by_name.append(p.name)
             continue
         candidate_pdfs.append(p)
 
+    # Safety fallback: if filename filter excluded every PDF in the folder (e.g. an estate map unusually
+    # named 'LYM_Record.pdf'), allow non-'export_report' PDFs through and rely on _is_table_report_page.
+    if not candidate_pdfs and all_existing_pdfs:
+        fallback_pdfs = [p for p in all_existing_pdfs if "export_report" not in p.name.lower()]
+        if fallback_pdfs:
+            candidate_pdfs = fallback_pdfs
+            skipped_by_name = [p.name for p in all_existing_pdfs if p not in set(fallback_pdfs)]
+
     if skipped_by_name:
         result.diagnostics.append(f"依檔名略過非圖則：{', '.join(skipped_by_name[:4])}")
     if not candidate_pdfs:
-        result.missing_trees = list(target_tree_ids)
         result.diagnostics.append("無可掃描之圖則 PDF")
+        result.missing_trees = list(target_tree_ids)
         return result
 
     # Preserve parent directory priority order (e.g. TRAM 2024 before TRAM 2023),
@@ -1797,7 +2048,7 @@ def extract_location_plans(
     # Keyed by (pdf_path, page_idx) -> (page_rect, {tree_id: rect}, has_shx)
     page_hits_map: dict[tuple[Path, int], tuple[pymupdf.Rect, dict[str, pymupdf.Rect], bool]] = {}
     remaining_to_find: set[str] = set(target_tree_ids)
-    ocr_queue: list[tuple[Path, int]] = []
+    ocr_queue: list[tuple[Path, int, int]] = []  # (pdf_path, pno, native_likely)
 
     # ── Phase 1: Instant (<0.05s) SHX & Vector Text Check Across All Candidate PDFs ──
     _emit_progress(f"正在快速檢查 {len(sorted_pdfs)} 份圖則的內嵌樹號標註…")
@@ -1841,72 +2092,111 @@ def extract_location_plans(
                         _record_samples(meta, labels)
 
                 if stats.get("needs_ocr"):
-                    ocr_queue.append((pdf_path, pno))
+                    ocr_queue.append((pdf_path, pno, int(stats.get("native_likely", 0))))
         finally:
             doc.close()
 
-    # ── Phase 2: On-Demand CAD OCG + RapidOCR / Tesseract Pass (With Early Stop) ──
-    for pdf_path, pno in ocr_queue:
-        meta = pdf_meta[pdf_path]
-        if not remaining_to_find:
-            meta["ocr_skipped_early"] = True
-            continue
-        try:
-            doc = _open_pdf_fast(pdf_path)
-        except Exception as exc:
-            meta["open_error"] = str(exc)
-            continue
-        try:
-            page = doc[pno]
-            _emit_progress(
-                f"正在掃描圖則 {pdf_path.name}（第 {pno + 1} 頁，尚餘 {len(remaining_to_find)} 棵樹待定位）…"
-            )
+    # Prioritize pages lacking dense native labels (<20) ahead of partially-annotated hybrid pages (>=20)
+    ocr_queue.sort(key=lambda item: (0 if item[2] < 20 else 1))
+    page_ocr_counts: dict[tuple[Path, int], int] = {}
+    rejected_table_pages: set[tuple[Path, int]] = set()
 
-            def _on_tile(ti: int, tt: int, _fname: str = pdf_path.name, _pno: int = pno) -> None:
-                _emit_progress(
-                    f"正在 OCR 掃描 {_fname}（第 {_pno + 1} 頁，區塊 {ti}/{tt}，首次掃描後永久快取）…"
+    def _run_ocr_phase(*, high_zoom: bool) -> None:
+        nonlocal remaining_to_find
+        for pdf_path, pno, _native_cnt in ocr_queue:
+            if (pdf_path, pno) in rejected_table_pages:
+                continue
+            meta = pdf_meta[pdf_path]
+            if not remaining_to_find:
+                if not high_zoom and not meta["ocr_ran"]:
+                    meta["ocr_skipped_early"] = True
+                continue
+            try:
+                doc = _open_pdf_fast(pdf_path)
+            except Exception as exc:
+                meta["open_error"] = str(exc)
+                continue
+            try:
+                page = doc[pno]
+                if high_zoom:
+                    _emit_progress(
+                        f"正在超高清放大補掃 {pdf_path.name}（第 {pno + 1} 頁，尚餘 {len(remaining_to_find)} 棵細字樹號）…"
+                    )
+                else:
+                    _emit_progress(
+                        f"正在掃描圖則 {pdf_path.name}（第 {pno + 1} 頁，尚餘 {len(remaining_to_find)} 棵樹待定位）…"
+                    )
+
+                def _on_tile(
+                    ti: int,
+                    tt: int,
+                    _fname: str = pdf_path.name,
+                    _pno: int = pno,
+                    _hz: bool = high_zoom,
+                ) -> None:
+                    prefix_msg = "正在超高清放大補掃" if _hz else "正在 OCR 掃描"
+                    _emit_progress(
+                        f"{prefix_msg} {_fname}（第 {_pno + 1} 頁，區塊 {ti}/{tt}，首次掃描後永久快取）…"
+                    )
+
+                labels, has_shx, used_ocr, stats = _extract_page_labels_with_meta(
+                    pdf_path,
+                    page,
+                    pno,
+                    target_tree_ids=sorted(remaining_to_find),
+                    allow_ocr=True,
+                    high_zoom=high_zoom,
+                    tile_progress_cb=_on_tile,
                 )
+                prev_cnt = page_ocr_counts.get((pdf_path, pno), 0)
+                new_cnt = max(prev_cnt, int(stats.get("ocr", 0)))
+                page_ocr_counts[(pdf_path, pno)] = new_cnt
+                if stats.get("ocr_ran"):
+                    meta["ocr_ran"] = True
+                if not labels:
+                    continue
 
-            labels, has_shx, used_ocr, stats = _extract_page_labels_with_meta(
-                pdf_path,
-                page,
-                pno,
-                target_tree_ids=sorted(remaining_to_find),
-                allow_ocr=True,
-                tile_progress_cb=_on_tile,
-            )
-            meta["ocr"] += int(stats.get("ocr", 0))
-            if stats.get("ocr_ran"):
-                meta["ocr_ran"] = True
-            if not labels:
-                continue
+                hits: dict[str, pymupdf.Rect] = {}
+                for tid in target_tree_ids:
+                    rect = _match_tree_in_labels(tid, labels, allow_fuzzy_prefix=used_ocr)
+                    if rect is not None:
+                        hits[tid] = rect
 
-            hits = {}
-            for tid in target_tree_ids:
-                rect = _match_tree_in_labels(tid, labels, allow_fuzzy_prefix=used_ocr)
-                if rect is not None:
-                    hits[tid] = rect
+                if not hits:
+                    _record_samples(meta, labels)
+                    continue
+                if not has_shx and _is_vertical_table_column(hits):
+                    meta["table_pages"] += 1
+                    rejected_table_pages.add((pdf_path, pno))
+                    continue
 
-            if not hits:
-                _record_samples(meta, labels)
-                continue
-            if not has_shx and _is_vertical_table_column(hits):
-                meta["table_pages"] += 1
-                continue
+                prev_entry = page_hits_map.get((pdf_path, pno))
+                if prev_entry is not None:
+                    prev_rect, prev_hits, prev_shx = prev_entry
+                    merged_hits = {**hits, **prev_hits}
+                    meta["matched"] += max(0, len(merged_hits) - len(prev_hits))
+                    page_hits_map[(pdf_path, pno)] = (prev_rect, merged_hits, prev_shx or has_shx)
+                    remaining_to_find -= set(merged_hits.keys())
+                else:
+                    meta["matched"] += len(hits)
+                    page_hits_map[(pdf_path, pno)] = (pymupdf.Rect(page.rect), hits, has_shx)
+                    remaining_to_find -= set(hits.keys())
+            finally:
+                doc.close()
 
-            prev_entry = page_hits_map.get((pdf_path, pno))
-            if prev_entry is not None:
-                prev_rect, prev_hits, prev_shx = prev_entry
-                merged_hits = {**hits, **prev_hits}
-                meta["matched"] += max(0, len(merged_hits) - len(prev_hits))
-                page_hits_map[(pdf_path, pno)] = (prev_rect, merged_hits, prev_shx or has_shx)
-                remaining_to_find -= set(merged_hits.keys())
-            else:
-                meta["matched"] += len(hits)
-                page_hits_map[(pdf_path, pno)] = (pymupdf.Rect(page.rect), hits, has_shx)
-                remaining_to_find -= set(hits.keys())
-        finally:
-            doc.close()
+    # ── Phase 2A: Standard 4x3 Regional CAD OCG + RapidOCR / Tesseract Pass (With Early Stop) ──
+    _run_ocr_phase(high_zoom=False)
+
+    # ── Phase 2B: High-Zoom 6x4 @ 8800px Rescue Pass ONLY When TRAM Trees Remain Unfound ──
+    # Recovers ultra-dense 1500+ tree estate maps (e.g. Lei Yue Mun) and faint hairline labels
+    # (e.g. Po Lam silver-gray PL-T0011, Ko Yee KYE-T0143/T0145) without slowing normal estates!
+    if remaining_to_find and ocr_queue and _is_rapidocr_available():
+        _sig_params = _extract_page_labels_ocr.__code__.co_varnames
+        if "high_zoom" in _sig_params:
+            _run_ocr_phase(high_zoom=True)
+
+    for (pdf_path, _pno), cnt in page_ocr_counts.items():
+        pdf_meta[pdf_path]["ocr"] += cnt
 
     # Assemble per-PDF diagnostics in deterministic priority order
     for pdf_path in sorted_pdfs:

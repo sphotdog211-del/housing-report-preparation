@@ -56,7 +56,7 @@ from referral_verifier import (
 APP_DIR = Path(__file__).resolve().parent
 APP_ID = "housing-report-preparation"
 APP_NAME = "Form 3 Routine Report"
-APP_VERSION = "v2.2"
+APP_VERSION = "v2.3"
 DEFAULT_PORT = 8768
 DEFAULT_TEMPLATE_PATH = APP_DIR / "templates_docx" / "TSC_Form_03_Blank_Template.docx"
 
@@ -307,10 +307,14 @@ def create_app(
 
                 tree_rows: list[dict[str, str]] = []
                 missing_in_tram: list[str] = []
+                tram_verified_ids: list[str] = []
                 for tid in tree_ids:
                     info = lookup_tram_tree(tram_trees, tid)
                     if info:
                         tree_rows.append(info)
+                        canonical_tid = (info.get("tree_id") or tid).strip() or tid
+                        if canonical_tid not in tram_verified_ids:
+                            tram_verified_ids.append(canonical_tid)
                     else:
                         missing_in_tram.append(tid)
                         tree_rows.append(
@@ -323,10 +327,14 @@ def create_app(
                             }
                         )
 
+                # If TRAM Excel(s) loaded for this estate, skip trees absent from all TRAM Excels
+                # (they will not exist on the TRAM PDF either, saving futile OCR scans & false PDF warnings).
+                pdf_target_ids = tram_verified_ids if tram_trees else list(tree_ids)
+
                 t_plan0 = time.time()
                 plan_res = extract_location_plans(
                     pdf_paths,
-                    tree_ids,
+                    pdf_target_ids,
                     progress_cb=lambda m, _tag=est_tag: _set_progress(f"{_tag}：{m}"),
                 )
                 t_plan_s = round(time.time() - t_plan0, 2)
@@ -337,6 +345,8 @@ def create_app(
                     )
                 else:
                     diagnostics.append(f"找不到 TRAM 屋邨資料夾（代號={estate_prefix or '無'}）")
+                if tram_trees and missing_in_tram:
+                    diagnostics.append(f"TRAM Excel 無紀錄已跳過圖則定位：{', '.join(missing_in_tram)}")
                 diagnostics.extend(plan_res.diagnostics)
 
                 # Always build into job_out_dir for browser download

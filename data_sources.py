@@ -856,25 +856,23 @@ def _scan_tram_dir_tree(tram_root: Path, max_depth: int = 4) -> list[tuple[int, 
     return collected
 
 
-def find_tram_estate_dir(
+def find_tram_estate_dirs_in_root(
     tram_root: Path,
     estate_prefix: str,
     estate_english: str = "",
     estate_chinese: str = "",
     max_depth: int = 4,
-) -> Path | None:
-    """Locate an estate folder under tram_root (up to max_depth levels deep) by code, English (exact/fuzzy), or Chinese name."""
+) -> list[Path]:
+    """Locate all matching non-nested estate folders under tram_root ordered by match quality."""
     if not tram_root or not tram_root.is_dir():
-        return None
+        return []
     codes = _code_variants(estate_prefix)
     eng_norm = _norm_key(estate_english)
     chi_clean = re.sub(r"[（(][^）)]*[）)]", "", (estate_chinese or "")).strip()
     if not codes and not eng_norm and not chi_clean:
-        return None
+        return []
 
-    best_rank: tuple[int, float, int] = (999, 0.0, 999)
-    best_path: Path | None = None
-
+    ranked: list[tuple[tuple[int, float, int, str], Path]] = []
     for depth, name, child in _scan_tram_dir_tree(tram_root, max_depth=max_depth):
         score, ratio = _folder_matches_estate(
             name,
@@ -884,12 +882,42 @@ def find_tram_estate_dir(
             eng_raw=estate_english,
         )
         if score > 0:
-            rank = (score, -ratio, depth)
-            if rank < best_rank:
-                best_rank = rank
-                best_path = child
+            ranked.append(((score, -ratio, depth, name.lower()), child))
 
-    return best_path
+    if not ranked:
+        return []
+    ranked.sort(key=lambda item: item[0])
+
+    # Keep top-tier matches (avoid mixing a weak fuzzy score=6 match when an exact score<=4 match exists)
+    best_score = ranked[0][0][0]
+    cutoff_score = 4 if best_score <= 4 else best_score
+    chosen: list[Path] = []
+    for (sc, _, _, _), p in ranked:
+        if sc > cutoff_score:
+            continue
+        rp = p.resolve()
+        if any(rp == c.resolve() or c.resolve() in rp.parents or rp in c.resolve().parents for c in chosen):
+            continue
+        chosen.append(p)
+    return chosen
+
+
+def find_tram_estate_dir(
+    tram_root: Path,
+    estate_prefix: str,
+    estate_english: str = "",
+    estate_chinese: str = "",
+    max_depth: int = 4,
+) -> Path | None:
+    """Locate the highest-priority estate folder under tram_root by code, English, or Chinese name."""
+    matches = find_tram_estate_dirs_in_root(
+        tram_root,
+        estate_prefix,
+        estate_english=estate_english,
+        estate_chinese=estate_chinese,
+        max_depth=max_depth,
+    )
+    return matches[0] if matches else None
 
 
 def _find_tram_excel_candidates(tram_estate_dir: Path, max_depth: int = 3) -> list[Path]:
@@ -1182,13 +1210,12 @@ def find_tram_estate_dirs(
     seen: set[str] = set()
     for entry in split_paths(tram_roots_raw):
         root = Path(entry)
-        d = find_tram_estate_dir(
+        for d in find_tram_estate_dirs_in_root(
             root,
             estate_prefix,
             estate_english=estate_english,
             estate_chinese=estate_chinese,
-        )
-        if d is not None:
+        ):
             key = str(d.resolve())
             if key not in seen:
                 seen.add(key)
