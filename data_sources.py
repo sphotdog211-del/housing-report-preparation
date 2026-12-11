@@ -106,9 +106,35 @@ NON_PRUNING_KEYWORDS = (
 )
 
 
+_CJK_VARIANT_TABLE = str.maketrans(
+    {
+        "寳": "寶",
+        "臺": "台",
+        "峯": "峰",
+        "啓": "啟",
+        "滙": "匯",
+        "衞": "衛",
+        "裏": "裡",
+        "恒": "恆",
+        "羣": "群",
+        "綫": "線",
+        "着": "著",
+        "佔": "占",
+        "爲": "為",
+        "眞": "真",
+        "村": "邨",
+    }
+)
+
+
+def normalize_cjk_variants(text: str) -> str:
+    """Normalize common HK Traditional Chinese variant glyphs (e.g. '寳達邨' -> '寶達邨')."""
+    return (text or "").strip().translate(_CJK_VARIANT_TABLE)
+
+
 def _norm_key(text: str) -> str:
     """Normalize estate/tree names for fuzzy matching."""
-    s = (text or "").strip().lower()
+    s = normalize_cjk_variants(text).lower()
     s = re.sub(r"\(.*?\)", "", s)
     s = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", s)
     return s
@@ -119,6 +145,11 @@ def normalize_tree_id(raw: str) -> str:
     s = (raw or "").strip().upper()
     s = re.sub(r"\s+", "", s)
     return s
+
+
+def tree_id_match_key(raw: str) -> str:
+    """Canonical comparison key ignoring prefix slashes (e.g. 'H/YME-T0001' == 'HYME-T0001')."""
+    return normalize_tree_id(raw).replace("/", "")
 
 
 def _parse_excel_date(val: Any) -> date | None:
@@ -1095,14 +1126,14 @@ def scan_photo_folder(
     if day_dir is None:
         return res
 
-    # Find matching estate folder (strip trailing staff initial like '油塘邨 R')
-    target_chi = estate_chinese.strip()
+    # Find matching estate folder (strip trailing staff initial like '油塘邨 R' and normalize CJK variants like '寳達邨')
+    target_chi = normalize_cjk_variants(estate_chinese)
     matched_estate_dir: Path | None = None
     staff_mark = ""
     for child in day_dir.iterdir():
         if not child.is_dir():
             continue
-        cname = child.name.strip()
+        cname = normalize_cjk_variants(child.name)
         if cname == target_chi:
             matched_estate_dir = child
             staff_mark = ""
@@ -1139,10 +1170,10 @@ def scan_photo_folder(
         elif "修" in sname and not any(kw in sname.lower() for kw in NON_PRUNING_KEYWORDS):
             photo_pruning_non_ks.append(tid)
 
-    photo_set = set(res.photo_trees)
-    att_set = set(attendance_routine_ids)
-    res.missing_in_photos = [t for t in attendance_routine_ids if t not in photo_set]
-    res.extra_in_photos = [t for t in photo_pruning_non_ks if t not in att_set]
+    photo_keys = {tree_id_match_key(t) for t in res.photo_trees}
+    att_keys = {tree_id_match_key(t) for t in attendance_routine_ids}
+    res.missing_in_photos = [t for t in attendance_routine_ids if tree_id_match_key(t) not in photo_keys]
+    res.extra_in_photos = [t for t in photo_pruning_non_ks if tree_id_match_key(t) not in att_keys]
     return res
 
 

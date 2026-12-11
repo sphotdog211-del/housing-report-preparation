@@ -165,7 +165,7 @@ def test_real_cswe_co_hahq_end_to_end(tmp_path: Path):
 
 @pytest.mark.skipif(not HAS_REAL_DATA, reason="Real Drive samples not present in /tmp/form3_inspect")
 def test_flask_web_app_api(tmp_path: Path):
-    app = create_app(data_dir=tmp_path / "data")
+    app = create_app(data_dir=tmp_path / "data", portal_secret="")
     client = app.test_client()
 
     # Health check
@@ -413,7 +413,7 @@ def test_ocr_discovery_and_tsv_without_pytesseract(tmp_path: Path, monkeypatch):
 
     # /api/status exposes sources.ocr cleanly without pytesseract installed
     monkeypatch.setenv("TESSERACT_CMD", str(stub_exe))
-    app = create_app(data_dir=tmp_path / "status_data")
+    app = create_app(data_dir=tmp_path / "status_data", portal_secret="")
     resp = app.test_client().get("/api/status")
     assert resp.status_code == 200
     ocr_info = resp.get_json()["sources"]["ocr"]
@@ -693,7 +693,7 @@ def test_referral_word_fallback_cache_backfill_and_photo_priority(tmp_path: Path
     photo_root = tmp_path / "photos"
     (photo_root / "2026-12月" / "20261210" / "啟業邨" / "KY-T0003 修 KS0099").mkdir(parents=True)
 
-    app = create_app(data_dir=tmp_path / "app_data")
+    app = create_app(data_dir=tmp_path / "app_data", portal_secret="")
     client = app.test_client()
     r = client.post(
         "/api/settings",
@@ -1453,7 +1453,7 @@ def test_v23_skip_non_tram_trees_and_multi_tram_dirs(tmp_path: Path, monkeypatch
 
     out_dir = tmp_path / "out"
     out_dir.mkdir()
-    app = create_app(data_dir=tmp_path / "app_data")
+    app = create_app(data_dir=tmp_path / "app_data", portal_secret="")
     client = app.test_client()
     assert (
         client.post(
@@ -1516,4 +1516,128 @@ def test_v23_skip_non_tram_trees_and_multi_tram_dirs(tmp_path: Path, monkeypatch
     assert set(tlm_res["missing_in_tram"]) == {"TLM-T0101", "TLM-T0102"}
     assert tlm_res["missing_in_pdf"] == []
     assert ocr_spy["calls"] == 0
+
+
+def test_v24_photo_slash_and_cjk_variant_matching(tmp_path: Path):
+    """Verify HRP-001 (H/YME vs HYME) and HRP-002 (寳達邨 U+5BF3 vs 寶達邨 U+5BF6) in scan_photo_folder."""
+    # HRP-001: Attendance uses H/YME-T0001.. while photo subfolders use HYME-T0001..
+    yme_dir = tmp_path / "2026-11月" / "20261116" / "油美苑"
+    for tid in ("HYME-T0001", "HYME-T0002", "HYME-T0021"):
+        (yme_dir / f"{tid} 修").mkdir(parents=True)
+
+    res_yme = scan_photo_folder(
+        photo_root=tmp_path,
+        target_date=date(2026, 11, 16),
+        estate_chinese="油美苑",
+        attendance_routine_ids=["H/YME-T0001", "H/YME-T0002", "H/YME-T0021"],
+    )
+    assert res_yme.estate_folder_found is True
+    assert res_yme.missing_in_photos == []
+    assert res_yme.extra_in_photos == []
+
+    # HRP-002: Folder uses variant '寳達邨' (U+5BF3) with staff initial 'R' vs registry '寶達邨' (U+5BF6)
+    ptt_dir = tmp_path / "2026-11月" / "20261116" / "\u5bf3達邨 R"
+    (ptt_dir / "PTT-T0100 修").mkdir(parents=True)
+
+    res_ptt = scan_photo_folder(
+        photo_root=tmp_path,
+        target_date=date(2026, 11, 16),
+        estate_chinese="\u5bf6達邨",
+        attendance_routine_ids=["PTT-T0100"],
+    )
+    assert res_ptt.estate_folder_found is True
+    assert res_ptt.staff_done_mark == "R"
+    assert res_ptt.missing_in_photos == []
+    assert res_ptt.extra_in_photos == []
+
+
+def test_v24_future_referral_keeps_historical_work_in_routine():
+    """Verify HRP-003: Referral issued AFTER target work date (e.g. 01/12/2026 > 18/11/2026) stays in Routine."""
+    from data_sources import ReferralRecord
+    from referral_verifier import evaluate_tree_referrals
+
+    future_rec = ReferralRecord(
+        tree_no="KY-T0721",
+        estate="Kai Yip Estate",
+        case_no="KY-2026-014",
+        item_no="KS0238",
+        date_of_referral="01/12/2026",
+        actual_completion_date="",
+    )
+    same_day_rec = ReferralRecord(
+        tree_no="KY-T0722",
+        estate="Kai Yip Estate",
+        case_no="KY-2026-011",
+        item_no="KS0235",
+        date_of_referral="18/11/2026",
+        actual_completion_date="",
+    )
+
+    ev_future = evaluate_tree_referrals(
+        tree_id="KY-T0721",
+        ref_matches=[future_rec],
+        target_date=date(2026, 11, 18),
+        folder_index=None,
+        store=None,
+    )
+    assert ev_future.active_referrals == []
+    assert len(ev_future.ignored_referrals) == 1
+    assert ev_future.ignored_referrals[0]["source"] == "future_referral"
+
+    # Same-day or earlier Referral still stays active Referral
+    ev_same = evaluate_tree_referrals(
+        tree_id="KY-T0722",
+        ref_matches=[same_day_rec],
+        target_date=date(2026, 11, 18),
+        folder_index=None,
+        store=None,
+    )
+    assert len(ev_same.active_referrals) == 1
+
+
+def test_v24_yau_mei_a4_zoom_and_a1_ocr_scale(tmp_path: Path, monkeypatch):
+    """Verify Yau Mei A4 vector crops do not over-magnify (labels ~8-11% width) while A1 OCR avoids 3.8x overshoot."""
+    import pymupdf
+    import pdf_plan
+
+    # 1. Yau Mei Court A4 (842x595 pt) with crisp vector Arial labels (~17.1x2.4 pt)
+    a4_page = pymupdf.Rect(0, 0, 842, 595)
+    yme_items = [
+        ("YME-T0130", pymupdf.Rect(220, 200, 237.1, 202.4)),
+        ("YME-T0131", pymupdf.Rect(225, 224, 242.1, 226.4)),
+        ("YME-T0132", pymupdf.Rect(228, 240, 245.1, 242.4)),
+        ("YME-T0021", pymupdf.Rect(232, 256, 249.1, 258.4)),
+    ]
+    clusters = pdf_plan._cluster_points(yme_items, a4_page)
+    assert len(clusters) == 1  # Nearby YME cluster stays unified instead of shattering
+    crop = pdf_plan._compute_crop_rect(clusters[0], a4_page)
+    # Previously crushed to 104pt (16.4% label width); now ~180-220pt (~8-10% label width, matching Yau Lai/Ko Yee)
+    assert 170.0 <= crop.width <= 235.0, f"Unexpected Yau Mei A4 crop width: {crop.width:.1f}pt"
+    label_width_ratio = 17.1 / crop.width
+    assert 0.07 <= label_width_ratio <= 0.11, f"Label width ratio out of ideal range: {label_width_ratio:.3f}"
+
+    # 2. HRP-005: A1 (2384x1684 pt) Phase 2A @ 5800px must render near 1595px/tile (not 2491px from 3.8 floor)
+    doc = pymupdf.open()
+    pg = doc.new_page(width=2384, height=1684)
+    pg.draw_rect(pymupdf.Rect(900, 700, 1200, 900), color=(0, 0, 0), fill=(0, 0, 0))
+    seen_widths: list[int] = []
+
+    def fake_invoke(_engine, arr):
+        seen_widths.append(int(arr.shape[1]))
+        return [([[100, 100], [180, 100], [180, 130], [100, 130]], "YL-T0001", 0.99)]
+
+    monkeypatch.setattr(pdf_plan, "_invoke_rapidocr", fake_invoke)
+    if pdf_plan.np is not None:
+        pdf_plan._run_rapidocr_tiled_pass(
+            pg,
+            object(),
+            target_long_edge=5800.0,
+            cols_land=4,
+            rows_land=3,
+            stop_targets=["YL-T0001"],
+        )
+        assert seen_widths, "Expected at least one OCR tile"
+        assert max(seen_widths) <= 1800, f"A1 tile overshot DBNet 1600px limit: {max(seen_widths)}px"
+    doc.close()
+
 

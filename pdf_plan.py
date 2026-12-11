@@ -784,7 +784,9 @@ def _run_rapidocr_tiled_pass(
     if np is None:
         return []
     prect = page.rect
-    scale = min(max(target_long_edge / max(prect.width, prect.height, 1.0), 3.8), 9.0)
+    # Match target_long_edge directly (5800px / 4 cols ~= 1595px/tile, aligning with RapidOCR Det.limit_side_len=1600)
+    # so A1 sheets (2384pt) do not overshoot to 9059px (2.44x wasted pixels immediately downscaled by DBNet).
+    scale = min(max(target_long_edge / max(prect.width, prect.height, 1.0), 2.0), 9.0)
     cols = cols_land if prect.width >= prect.height else rows_land
     rows = rows_land if prect.width >= prect.height else cols_land
     total_tiles = rows * cols
@@ -1048,7 +1050,7 @@ def _extract_page_labels_ocr(
                         )
                         found = _merge_dedup_labels(found, ocg_found)
                 likely_cnt = sum(1 for t, _ in found if _is_likely_tree_label(t))
-                if _all_targets_found_on_main_map(target_tree_ids, found) or likely_cnt >= 8:
+                if _all_targets_found_on_main_map(target_tree_ids, found) or likely_cnt >= 4:
                     active_mode = "ocg"
                     active_tiles = ocg_tiles
 
@@ -1647,16 +1649,34 @@ def _match_tree_in_labels(
 # ── Diameter-Bounded, Label-Size-Aware Clustering & Cropping ─────────────────
 
 
-def _estimate_label_height_pt(items: list[tuple[str, pymupdf.Rect]]) -> float:
-    """Estimate typical label character height (in PDF points) among matched trees."""
+def _estimate_label_size_pt(items: list[tuple[str, pymupdf.Rect]]) -> tuple[float, float]:
+    """Estimate typical label (width, height) in PDF points among matched trees."""
+    widths = sorted(
+        max(r.width, r.height)
+        for _, r in items
+        if r.width > 0 and r.height > 0
+    )
     heights = sorted(
         min(max(r.width, 0.5), max(r.height, 0.5))
         for _, r in items
         if r.width > 0 and r.height > 0
     )
     if not heights:
-        return 8.0
-    return max(2.5, min(heights[len(heights) // 2], 18.0))
+        return (22.0, 8.0)
+    med_w = max(8.0, min(widths[len(widths) // 2], 70.0))
+    med_h = max(2.5, min(heights[len(heights) // 2], 18.0))
+    return med_w, med_h
+
+
+def _estimate_label_height_pt(items: list[tuple[str, pymupdf.Rect]]) -> float:
+    """Estimate typical label character height (in PDF points) among matched trees."""
+    return _estimate_label_size_pt(items)[1]
+
+
+def _is_tight_vector_label(med_w: float, med_h: float) -> bool:
+    """Return True for crisp unpadded vector text boxes (e.g. Yau Mei Arial 17x2.4pt, aspect > 3.5)
+    versus 2x-padded AutoCAD SHX / RapidOCR boxes (typically 22x9pt, aspect ~2.4)."""
+    return (med_w / max(med_h, 0.5)) > 3.5
 
 
 def _readable_span_limits(
@@ -1665,14 +1685,26 @@ def _readable_span_limits(
 ) -> tuple[float, float, float]:
     """Compute label-anchored (max_span_w, max_span_h, max_gap_dist) so Tree IDs print large & sharp in Word.
 
-    Crucially anchors limits to `med_h` (character height in PDF pt) rather than a `page_rect.width` floor,
-    so large A1 (`2384x1684 pt`) sheets like KNM / SMG zoom in 2x tighter than A3 (`1191x842 pt`) sheets
-    and keep the exact same bold readable font size across the 6.69-inch Word table column.
+    Anchors limits to both label width & height so:
+    - Large A1 (`2384x1684 pt`) sheets like Yau Lai / KNM / SMG keep their tight ~13% zoom.
+    - Smaller A4/A3 vector sheets with wide unpadded labels (like Yau Mei Court `842x595 pt`, 17x2.4pt Arial)
+      do not get crushed to a 105pt postage stamp with cut-off surrounding building context.
     """
-    med_h = _estimate_label_height_pt(items)
-    max_span_w = min(page_rect.width * 0.13, max(med_h * 15.5, 85.0))
-    max_span_h = min(page_rect.height * 0.15, max(med_h * 12.0, 68.0))
-    max_gap_dist = min(max_span_w * 0.62, max(med_h * 9.5, 56.0))
+    med_w, med_h = _estimate_label_size_pt(items)
+    tight_vec = _is_tight_vector_label(med_w, med_h)
+
+    page_cap_w = min(page_rect.width * 0.34, max(page_rect.width * 0.13, 250.0))
+    page_cap_h = min(page_rect.height * 0.34, max(page_rect.height * 0.15, 195.0))
+
+    label_span_w = max(med_h * 15.5, med_w * (9.5 if tight_vec else 6.8), 85.0)
+    label_span_h = max(med_h * 12.0, med_w * (7.0 if tight_vec else 5.2), 68.0)
+
+    max_span_w = min(page_cap_w, label_span_w)
+    max_span_h = min(page_cap_h, label_span_h)
+    max_gap_dist = min(
+        max_span_w * 0.62,
+        max(med_h * 9.5, med_w * (5.8 if tight_vec else 4.2), 56.0),
+    )
     return max_span_w, max_span_h, max_gap_dist
 
 
@@ -1855,16 +1887,21 @@ def _compute_crop_rect(
 
     span_w = max_x - min_x
     span_h = max_y - min_y
-    med_h = _estimate_label_height_pt(cluster)
+    med_w, med_h = _estimate_label_size_pt(cluster)
+    tight_vec = _is_tight_vector_label(med_w, med_h)
 
-    # Anchor minimum crop window to label character height (`med_h * 12.5`) rather than page width,
-    # so large A1 maps zoom right in on the immediate building block instead of zooming out!
-    min_crop_w = min(page_rect.width * 0.125, max(med_h * 12.5, 96.0))
-    min_crop_h = min(page_rect.height * 0.115, max(med_h * 9.2, 70.0))
+    # On large A1 maps (2384pt), keep tight ~12.5% page cap (Yau Lai / KNM / SMG);
+    # on smaller A4/A3 maps with crisp vector Tree IDs (e.g. Yau Mei Court 842x595pt, 17x2.4pt Arial),
+    # avoid crushing crop_w to 105pt (~16-20% label width) and keep labels around ~8.5-11% of image width.
+    crop_cap_w = min(page_rect.width * 0.32, max(page_rect.width * 0.125, 220.0))
+    crop_cap_h = min(page_rect.height * 0.32, max(page_rect.height * 0.115, 160.0))
 
-    pad_x = max(span_w * 0.18, med_h * 3.4, 20.0)
-    pad_right = pad_x + max(med_h * 2.6, 14.0)
-    pad_y = max(span_h * 0.20, med_h * 3.0, 16.0)
+    min_crop_w = min(crop_cap_w, max(med_h * 12.5, med_w * (10.5 if tight_vec else 6.0), 96.0))
+    min_crop_h = min(crop_cap_h, max(med_h * 9.2, med_w * (7.4 if tight_vec else 4.4), 70.0))
+
+    pad_x = max(span_w * 0.18, med_h * 3.4, med_w * (1.8 if tight_vec else 1.0), 20.0)
+    pad_right = pad_x + max(med_h * 2.6, med_w * (1.2 if tight_vec else 0.8), 14.0)
+    pad_y = max(span_h * 0.20, med_h * 3.0, med_w * (1.6 if tight_vec else 0.9), 16.0)
 
     x0 = min_x - pad_x
     x1 = max_x + pad_right

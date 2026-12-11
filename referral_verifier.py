@@ -987,6 +987,21 @@ def evaluate_tree_referrals(
         insp_date = parse_date_flexible(rec.actual_inspection_date)
         entry_key = make_referral_entry_key(rec.item_no, rec.case_no, tid)
 
+        # Layer 0: Future Referral issued AFTER the target work date must not exclude historical Routine pruning
+        if ref_date is not None and ref_date > target_date:
+            res.ignored_referrals.append(
+                {
+                    "key": entry_key,
+                    "label": label,
+                    "item_no": rec.item_no,
+                    "case_no": rec.case_no,
+                    "source": "future_referral",
+                    "completion_date": "",
+                    "reason": f"Referral 發出日期（{format_date_dmy(ref_date)}）晚於工作日，保留於 Routine",
+                }
+            )
+            continue
+
         # Layer 1: Excel Actual Completion Date / N/A / Submitted Completion Report
         excel_comp_raw = (rec.actual_completion_date or "").strip()
         excel_comp_date = parse_date_flexible(excel_comp_raw)

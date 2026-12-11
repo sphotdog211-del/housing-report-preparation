@@ -56,7 +56,7 @@ from referral_verifier import (
 APP_DIR = Path(__file__).resolve().parent
 APP_ID = "housing-report-preparation"
 APP_NAME = "Form 3 Routine Report"
-APP_VERSION = "v2.3"
+APP_VERSION = "v2.4"
 DEFAULT_PORT = 8768
 DEFAULT_TEMPLATE_PATH = APP_DIR / "templates_docx" / "TSC_Form_03_Blank_Template.docx"
 
@@ -627,7 +627,7 @@ def create_app(
                     verify_stats["newly_recorded"] += eval_res.newly_recorded_count
                     for ig in ignored_refs:
                         src = ig.get("source", "")
-                        if src in ("excel", "excel_na", "excel_submitted"):
+                        if src in ("excel", "excel_na", "excel_submitted", "future_referral"):
                             verify_stats["ignored_via_excel"] += 1
                         elif src == "cache":
                             verify_stats["ignored_via_cache"] += 1
