@@ -552,6 +552,56 @@ class PortalIntegration:
             resp.headers["X-Portal-Error-Code"] = error_code
         return resp, 403
 
+    def _reject_sso(
+        self,
+        *,
+        msg: str,
+        summary: str,
+        reason: str,
+        secret_source: str,
+        force_json: bool = False,
+    ) -> Response | tuple[Response, int]:
+        detail = self.format_request_diagnostics(
+            {
+                "來源層": f"{self.app_id} (Portal SSO 驗證)",
+                "拒絕原因": reason,
+                "金鑰來源": secret_source or "(none)",
+            }
+        )
+        _LOGGER.warning(
+            "Portal SSO rejected on %s %s (app=%s secret_source=%s reason=%s)",
+            request.method,
+            request.path,
+            self.app_id,
+            secret_source or "(none)",
+            reason,
+        )
+        error_code = self.report_error(
+            status_code=403,
+            summary=summary,
+            detail=detail,
+            username="",
+            client_ip=(request.remote_addr or "").strip(),
+        )
+        if force_json or self.wants_json():
+            payload: dict[str, Any] = {"ok": False, "error": msg}
+            if error_code:
+                payload["error_code"] = error_code
+            resp = jsonify(payload)
+            if error_code:
+                resp.headers["X-Portal-Error-Code"] = error_code
+            return resp, 403
+        html_msg = f"{msg}（錯誤編號：{error_code}）" if error_code else msg
+        resp = Response(
+            f"<!DOCTYPE html><html lang='zh-Hant'><meta charset='utf-8'>"
+            f"<title>403 Forbidden</title><body><p>{html_msg}</p></body></html>",
+            status=403,
+            mimetype="text/html; charset=utf-8",
+        )
+        if error_code:
+            resp.headers["X-Portal-Error-Code"] = error_code
+        return resp
+
     def _before_request_guard(self) -> Response | tuple[Response, int] | None:
         if request.path in {"/health", "/api/health"} or request.path.startswith("/static/"):
             return None
@@ -565,18 +615,22 @@ class PortalIntegration:
                 if not secret
                 else "CK Workspace SSO 金鑰驗證失敗，請確認 portal_secret.key 設定是否與統籌頁一致。"
             )
-            _LOGGER.warning("Portal SSO rejected on %s %s (secret_source=%s)", request.method, request.path, secret_source or "(none)")
-            return jsonify({"ok": False, "error": msg}), 403
+            reason = "未載入 portal_secret.key" if not secret else f"X-Portal-Secret 與 {secret_source} 不一致"
+            return self._reject_sso(
+                msg=msg,
+                summary=f"Portal SSO 金鑰驗證失敗：{reason}",
+                reason=reason,
+                secret_source=secret_source,
+                force_json=True,
+            )
 
         if self.enforce_portal_when_configured and secret and not verified:
-            msg = "請透過 CK Workspace 內網統籌入口存取此工具。"
-            if self.wants_json():
-                return jsonify({"ok": False, "error": msg}), 403
-            return Response(
-                f"<!DOCTYPE html><html lang='zh-Hant'><meta charset='utf-8'>"
-                f"<title>403 Forbidden</title><body><p>{msg}</p></body></html>",
-                status=403,
-                mimetype="text/html; charset=utf-8",
+            return self._reject_sso(
+                msg="請透過 CK Workspace 內網統籌入口存取此工具。",
+                summary="未經 CK Workspace 統籌入口直接存取（缺少有效 X-Portal-Secret）",
+                reason="直接連線缺少有效 X-Portal-Secret",
+                secret_source=secret_source,
+                force_json=False,
             )
 
         # 2. CSRF origin/referer verification with :80/:443 normalization

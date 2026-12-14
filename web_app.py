@@ -848,8 +848,8 @@ def create_app(
             raw_bytes = up.read()
             try:
                 backup_payload = json.loads(raw_bytes.decode("utf-8-sig"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                return jsonify({"error": f"備份檔不是有效的 JSON：{exc}"}), 400
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return jsonify({"error": "備份檔不是有效的 JSON 格式，請確認檔案未損毀且為 UTF-8 編碼的 .json 檔。"}), 400
         else:
             body = request.get_json(silent=True)
             if not isinstance(body, dict):
