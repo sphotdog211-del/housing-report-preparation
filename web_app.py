@@ -627,11 +627,11 @@ def create_app(
                     verify_stats["newly_recorded"] += eval_res.newly_recorded_count
                     for ig in ignored_refs:
                         src = ig.get("source", "")
-                        if src in ("excel", "excel_na", "excel_submitted", "future_referral"):
+                        if src in ("excel", "excel_na", "excel_submitted", "future_referral", "excel_no_mitigation"):
                             verify_stats["ignored_via_excel"] += 1
                         elif src == "cache":
                             verify_stats["ignored_via_cache"] += 1
-                        elif src == "word_after_photo":
+                        elif src in ("word_after_photo", "word_no_mitigation"):
                             verify_stats["ignored_via_word"] += 1
 
                     if eval_res.active_referrals or photo_ks:
@@ -655,7 +655,7 @@ def create_app(
                             ig_summary = "、".join(
                                 f"{ig['label']}（{ig['reason']}）" for ig in ignored_refs
                             )
-                            reason = f"Routine 修剪（已自動忽略已完工 Referral：{ig_summary}）"
+                            reason = f"Routine 修剪（已自動忽略 Referral：{ig_summary}）"
                         else:
                             reason = "Routine 修剪"
                         default_selected = True

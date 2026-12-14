@@ -151,11 +151,132 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise last_err
 
 
-# ── Fast Word (.docx) After-Photo Inspector ──────────────────────────────────
+# ── Mitigation Actionability Classifier (aligned with Housing Work Order) ────
+
+
+def _work_phrases(mitigation: str) -> list[str]:
+    """Map an English mitigation to frontline contractor work phrases (from Housing Work Order)."""
+    low = re.sub(r"\s+", " ", (mitigation or "").lower()).strip()
+    if not low:
+        return []
+    found: list[tuple[int, str]] = []
+
+    def add(pos: int, phrase: str) -> None:
+        if pos < 0 or any(item == phrase for _pos, item in found):
+            return
+        found.append((pos, phrase))
+
+    def earliest(*needles: str) -> int:
+        positions = [low.find(needle) for needle in needles if needle in low]
+        return min(positions) if positions else -1
+
+    staking_pos = earliest("staking removal", "removal of tree staking", "remove the staking")
+    if staking_pos < 0:
+        staking_match = re.search(r"\b(?:removal\s+of|remove)\b[^,.;]{0,30}\bstaking\b", low)
+        if staking_match is not None:
+            staking_pos = staking_match.start()
+    add(staking_pos, "拆威也")
+    add(
+        earliest(
+            "lowering the tree stump",
+            "lowering tree stump",
+            "lower the tree stump",
+            "lower tree stump",
+        ),
+        "批平樹頭",
+    )
+    for match in re.finditer(r"stump", low):
+        window = low[max(0, match.start() - 40) : match.start()]
+        if re.search(r"exclud|except|without|\bno\b", window):
+            continue
+        # "lower tree stump" is 批平樹頭, not 起樹頭.
+        if re.search(r"lower(?:ing)?(?:\s+the)?\s+tree\s+$", window):
+            continue
+        add(match.start(), "起樹頭")
+        break
+    including_stump = re.search(r"including\s+(?:the\s+)?(?:tree\s+)?stump", low) is not None
+    excluding_stump = re.search(r"exclud\w*\s+(?:the\s+)?(?:tree\s+)?stump", low) is not None
+    for match in re.finditer(r"tree removal", low):
+        window = low[max(0, match.start() - 24) : match.end() + 48]
+        if "staking" in window:
+            continue
+        if excluding_stump and not including_stump:
+            add(match.start(), "斬")
+            add(match.end(), "不用起樹頭")
+        else:
+            add(match.start(), "斬樹")
+        break
+    add(earliest("pruning", "crown cleaning", "crown reduction"), "修")
+    add(earliest("pesticide", "fungicide", "chemical", "application"), "噴藥")
+    add(earliest("tree tape", "wrapping"), "包皺紋膠紙")
+    add(earliest("soil refill"), "填泥")
+    add(earliest("re-staking", "re-installation"), "扶")
+    add(earliest("handpicking", "larvae", "pupa"), "除蟲")
+    found.sort(key=lambda item: item[0])
+    return [phrase for _pos, phrase in found]
+
+
+def is_no_mitigation_required(mitigation: str) -> bool:
+    """Return True when a tree's mitigation cell requires no frontline contractor work.
+
+    Mirrors Housing Work Order (`workorder.py::_no_mitigation`):
+    - "no mitigation" (e.g. "No mitigation measure is required")
+    - "by PSA" / "by EMO" (carried out by PSA/EMO, not frontline contractor)
+    - "monitor" / "monitoring" / "laboratory analysis" / "lab analysis" / "refer to"
+      when no frontline contractor work phrase is present in the same cell.
+    """
+    low = re.sub(r"\s+", " ", (mitigation or "").lower()).strip()
+    if not low:
+        return False
+    if "no mitigation" in low:
+        return True
+    if re.search(r"\bby\s+(?:psa|emo)\b", low):
+        return True
+    if re.search(r"\bmonitor(?:ing)?\b|\blaboratory\s+analysis\b|\blab\s+analysis\b|\brefer\s+to\b", low):
+        return not _work_phrases(mitigation)
+    return False
+
+
+def is_excel_recommendation_no_mitigation(recommendation: str) -> bool:
+    """Conservative Excel-level check for Recommendation cells that may cover multiple trees."""
+    raw = (recommendation or "").strip()
+    if not raw or not is_no_mitigation_required(raw):
+        return False
+    low = re.sub(r"\s+", " ", raw.lower()).strip()
+    if re.search(r"\bby\s+(?:psa|emo)\b", low):
+        # Guard against multi-tree Excel rows like "T001: Tree pruning; T002: Tree removal by PSA"
+        clauses = [c.strip() for c in re.split(r"[;\n]+", raw) if c.strip()]
+        if len(clauses) > 1:
+            for clause in clauses:
+                if _work_phrases(clause) and not is_no_mitigation_required(clause):
+                    return False
+    return True
+
+
+def _short_mitigation(text: str, limit: int = 60) -> str:
+    compact = re.sub(r"\s+", " ", (text or "")).strip()
+    if len(compact) <= limit:
+        return compact
+    return compact[: limit - 1].rstrip() + "…"
+
+
+# ── Fast Word (.docx) After-Photo & Mitigation Inspector ─────────────────────
 
 
 def _cell_text(tc: etree._Element) -> str:
     return "".join(tc.xpath(".//w:t/text()", namespaces=XML_NS)).strip()
+
+
+def _cell_text_multiline(tc: etree._Element) -> str:
+    """Extract cell text preserving paragraph breaks as newlines so words never glue together."""
+    paras: list[str] = []
+    for p in tc.xpath("w:p", namespaces=XML_NS):
+        txt = "".join(p.xpath(".//w:t/text()", namespaces=XML_NS)).strip()
+        if txt:
+            paras.append(txt)
+    if paras:
+        return "\n".join(paras)
+    return _cell_text(tc)
 
 
 def _cell_has_image(tc: etree._Element) -> bool:
@@ -183,24 +304,16 @@ def _row_cells_by_col(tr: etree._Element) -> dict[int, etree._Element]:
 
 
 def inspect_referral_docx(docx_path: Path) -> dict[str, dict[str, Any]]:
-    """Inspect a Referral Form 03 .docx for trees that already have After photos.
+    """Inspect a Referral Form 03 .docx for trees with After photos or non-actionable mitigations.
 
     Reads ONLY 'word/document.xml' from the zip archive so even 70+ MB image-heavy
     documents are inspected in milliseconds without decompressing photos.
 
-    Returns:
-        {
-            "LAO-T0105": {
-                "tree_id": "LAO-T0105",
-                "has_after_photo": True,
-                "completion_date": "2026-11-12",  # ISO YYYY-MM-DD or ""
-                "doc_name": "TSC_Form 03_LAO-2026-022.docx",
-                "doc_path": "...",
-                "doc_mtime": "2026-11-12 17:10:00",
-                "doc_mtime_date": "2026-11-12",
-            },
-            ...
-        }
+    Returns a dict keyed by normalized Tree ID. Each entry is either:
+    - After-photo completion (`has_after_photo=True`, `no_mitigation=False`), or
+    - Non-contractor / no-mitigation item (`has_after_photo=False`, `no_mitigation=True`),
+      such as "Keep close monitoring", "Refer to ...", "No mitigation measure is required",
+      or work carried out "by PSA" / "by EMO".
     """
     if not docx_path.is_file():
         return {}
@@ -229,36 +342,122 @@ def inspect_referral_docx(docx_path: Path) -> dict[str, dict[str, Any]]:
 
     tables = root.xpath(".//w:tbl", namespaces=XML_NS)
 
-    # Pass 1: Extract Summary Table 'Date of Completion' per Tree ID as a secondary
-    # fallback ONLY used after an After photo is confirmed in the Mitigations table.
+    # Pass 1: Extract Summary Table 'Date of Completion' and 'Proposed mitigation measures' per Tree ID.
     summary_dates: dict[str, str] = {}
+    summary_mitigations: dict[str, list[str]] = {}
+    last_summary_hdr: dict[str, int | None] | None = None
+
+    def _row_unique_cells(col_map: dict[int, etree._Element]) -> list[tuple[int, etree._Element, str]]:
+        unique: list[tuple[int, etree._Element, str]] = []
+        seen: set[int] = set()
+        for c, tc in col_map.items():
+            if id(tc) in seen:
+                continue
+            seen.add(id(tc))
+            unique.append((c, tc, re.sub(r"\s+", " ", _cell_text(tc).lower())))
+        return unique
+
+    def _is_before_after_header(unique_cells: list[tuple[int, etree._Element, str]]) -> bool:
+        b_cell = next(((c, tc) for c, tc, tx in unique_cells if "before" in tx and len(tx) <= 40), None)
+        if b_cell is None:
+            return False
+        a_cell = next(
+            ((c, tc) for c, tc, tx in unique_cells if "after" in tx and len(tx) <= 40 and tc is not b_cell[1]),
+            None,
+        )
+        return a_cell is not None
+
     for tbl in tables:
         rows = tbl.xpath("w:tr", namespaces=XML_NS)
-        hdr_map: dict[str, int] | None = None
-        for tr in rows:
+        if not rows:
+            continue
+
+        hdr_map: dict[str, int | None] | None = None
+        start_row_idx = 0
+        has_before_after = False
+
+        for r_idx, tr in enumerate(rows):
             col_map = _row_cells_by_col(tr)
-            if hdr_map is None:
-                unique_cells: list[tuple[int, etree._Element, str]] = []
-                seen_tc: set[int] = set()
-                for c, tc in col_map.items():
-                    if id(tc) in seen_tc:
+            unique_cells = _row_unique_cells(col_map)
+            if _is_before_after_header(unique_cells):
+                has_before_after = True
+                break
+            t_cell = next(((c, tc) for c, tc, tx in unique_cells if "tree id" in tx or "tree no" in tx), None)
+            d_cell = next(
+                ((c, tc) for c, tc, tx in unique_cells if "completion" in tx and (t_cell is None or tc is not t_cell[1])),
+                None,
+            )
+            m_cell = next(
+                (
+                    (c, tc)
+                    for c, tc, tx in unique_cells
+                    if ("mitigation" in tx or "recommendation" in tx)
+                    and "photos showing" not in tx
+                    and (t_cell is None or tc is not t_cell[1])
+                    and (d_cell is None or tc is not d_cell[1])
+                ),
+                None,
+            )
+            if t_cell is not None and (d_cell is not None or m_cell is not None):
+                hdr_map = {
+                    "tree": t_cell[0],
+                    "date": d_cell[0] if d_cell is not None else None,
+                    "mitigation": m_cell[0] if m_cell is not None else None,
+                }
+                last_summary_hdr = hdr_map
+                start_row_idx = r_idx + 1
+                break
+
+        if has_before_after:
+            continue
+
+        # Handle split Summary Table continuation on next page (no repeated header row)
+        if hdr_map is None and last_summary_hdr is not None:
+            t_col = last_summary_hdr["tree"]
+            if t_col is not None:
+                req_cols = [c for c in last_summary_hdr.values() if c is not None]
+                max_req = max(req_cols) if req_cols else 0
+                is_cont = False
+                for tr in rows:
+                    col_map = _row_cells_by_col(tr)
+                    if len(col_map) <= max_req:
                         continue
-                    seen_tc.add(id(tc))
-                    unique_cells.append((c, tc, re.sub(r"\s+", " ", _cell_text(tc).lower())))
-                t_cell = next(((c, tc) for c, tc, tx in unique_cells if "tree id" in tx), None)
-                d_cell = next(((c, tc) for c, tc, tx in unique_cells if "completion" in tx), None)
-                if t_cell is not None and d_cell is not None and t_cell[1] is not d_cell[1]:
-                    hdr_map = {"tree": t_cell[0], "date": d_cell[0]}
+                    tc_t = col_map.get(t_col)
+                    if tc_t is not None and TREE_ID_RE.search(_cell_text(tc_t)):
+                        is_cont = True
+                        break
+                if is_cont:
+                    hdr_map = last_summary_hdr
+                    start_row_idx = 0
+
+        if hdr_map is None or hdr_map["tree"] is None:
+            continue
+
+        t_col = hdr_map["tree"]
+        d_col = hdr_map["date"]
+        m_col = hdr_map["mitigation"]
+        for tr in rows[start_row_idx:]:
+            col_map = _row_cells_by_col(tr)
+            tc_tree = col_map.get(t_col)
+            if tc_tree is None:
                 continue
-            tc_tree = col_map.get(hdr_map["tree"])
-            tc_date = col_map.get(hdr_map["date"])
-            if tc_tree is None or tc_date is None:
+            found_tids = [normalize_tree_id(m) for m in TREE_ID_RE.findall(_cell_text(tc_tree))]
+            if not found_tids:
                 continue
-            d_parsed = parse_date_flexible(_cell_text(tc_date))
-            if not d_parsed:
-                continue
-            for raw_tid in TREE_ID_RE.findall(_cell_text(tc_tree)):
-                summary_dates.setdefault(normalize_tree_id(raw_tid), d_parsed.isoformat())
+            if d_col is not None:
+                tc_date = col_map.get(d_col)
+                if tc_date is not None:
+                    d_parsed = parse_date_flexible(_cell_text(tc_date))
+                    if d_parsed:
+                        for tid in found_tids:
+                            summary_dates.setdefault(tid, d_parsed.isoformat())
+            if m_col is not None:
+                tc_mit = col_map.get(m_col)
+                if tc_mit is not None:
+                    mit_text = _cell_text_multiline(tc_mit)
+                    if mit_text:
+                        for tid in found_tids:
+                            summary_mitigations.setdefault(tid, []).append(mit_text)
 
     # Pass 2: Inspect 'Photos showing the Mitigations' table(s) for After photos.
     completed: dict[str, dict[str, Any]] = {}
@@ -271,13 +470,7 @@ def inspect_referral_docx(docx_path: Path) -> dict[str, dict[str, Any]]:
 
         for r_idx, tr in enumerate(rows):
             col_map = _row_cells_by_col(tr)
-            unique_cells = []
-            seen_tc = set()
-            for c, tc in col_map.items():
-                if id(tc) in seen_tc:
-                    continue
-                seen_tc.add(id(tc))
-                unique_cells.append((c, tc, re.sub(r"\s+", " ", _cell_text(tc).lower())))
+            unique_cells = _row_unique_cells(col_map)
 
             # Require distinct cells for 'Before' and 'After' so merged instruction rows
             # like "...the difference before and after the remedial action..." are skipped.
@@ -347,12 +540,33 @@ def inspect_referral_docx(docx_path: Path) -> dict[str, dict[str, Any]]:
                     completed[tid] = {
                         "tree_id": tid,
                         "has_after_photo": True,
+                        "no_mitigation": False,
+                        "mitigation": "; ".join(dict.fromkeys(p.strip() for p in summary_mitigations.get(tid, []) if p.strip())),
                         "completion_date": comp_iso,
                         "doc_name": docx_path.name,
                         "doc_path": str(docx_path),
                         "doc_mtime": doc_mtime,
                         "doc_mtime_date": doc_mtime_date,
                     }
+
+    # Pass 3: Flag trees whose Summary Table mitigation requires no frontline contractor work
+    # (e.g. Keep close monitoring / Refer to ... / No mitigation / by PSA / by EMO).
+    for tid, mit_parts in summary_mitigations.items():
+        if tid in completed:
+            continue
+        combined_mit = "; ".join(dict.fromkeys(p.strip() for p in mit_parts if p.strip()))
+        if combined_mit and is_no_mitigation_required(combined_mit):
+            completed[tid] = {
+                "tree_id": tid,
+                "has_after_photo": False,
+                "no_mitigation": True,
+                "mitigation": combined_mit,
+                "completion_date": "",
+                "doc_name": docx_path.name,
+                "doc_path": str(docx_path),
+                "doc_mtime": doc_mtime,
+                "doc_mtime_date": doc_mtime_date,
+            }
 
     return completed
 
@@ -698,6 +912,7 @@ class CompletedReferralStore:
             "doc_path": str(raw.get("doc_path") or "").strip(),
             "doc_mtime": str(raw.get("doc_mtime") or "").strip(),
             "doc_mtime_date": mtime_date_iso,
+            "mitigation": str(raw.get("mitigation") or "").strip(),
             "source": str(raw.get("source") or "word_after_photo").strip(),
             "detected_at": str(raw.get("detected_at") or _now_str()).strip(),
             "detected_by": str(raw.get("detected_by") or "").strip(),
@@ -724,7 +939,7 @@ class CompletedReferralStore:
             def _matches(e: dict[str, Any]) -> bool:
                 hay = " ".join(
                     str(e.get(f, "") or "")
-                    for f in ("key", "item_no", "case_no", "tree_id", "estate", "doc_name", "completion_date")
+                    for f in ("key", "item_no", "case_no", "tree_id", "estate", "doc_name", "completion_date", "mitigation", "source")
                 ).lower()
                 return q in hay
 
@@ -753,7 +968,7 @@ class CompletedReferralStore:
                 else:
                     # Enrich missing fields (e.g., if completion_date or estate was previously blank)
                     updated = dict(existing)
-                    for field_name in ("completion_date", "case_no", "estate", "doc_name", "doc_path", "doc_mtime", "doc_mtime_date"):
+                    for field_name in ("completion_date", "case_no", "estate", "doc_name", "doc_path", "doc_mtime", "doc_mtime_date", "mitigation"):
                         if not updated.get(field_name) and sanitized.get(field_name):
                             updated[field_name] = sanitized[field_name]
                             changed = True
@@ -899,7 +1114,7 @@ class CompletedReferralStore:
                     else:
                         # Fill any missing fields from backup
                         upd = dict(merged[k])
-                        for fn in ("completion_date", "case_no", "estate", "doc_name", "doc_path", "doc_mtime", "doc_mtime_date"):
+                        for fn in ("completion_date", "case_no", "estate", "doc_name", "doc_path", "doc_mtime", "doc_mtime_date", "mitigation"):
                             if not upd.get(fn) and v.get(fn):
                                 upd[fn] = v[fn]
                         merged[k] = upd
@@ -1039,9 +1254,42 @@ def evaluate_tree_referrals(
                 )
                 continue
 
-        # Layer 2: Persistent Completed Referral Cache
+        if is_excel_recommendation_no_mitigation(rec.recommendation):
+            mit_snippet = _short_mitigation(rec.recommendation)
+            res.ignored_referrals.append(
+                {
+                    "key": entry_key,
+                    "label": label,
+                    "item_no": rec.item_no,
+                    "case_no": rec.case_no,
+                    "source": "excel_no_mitigation",
+                    "completion_date": "",
+                    "mitigation": rec.recommendation,
+                    "reason": f"Excel 建議無須承辦商施工（{mit_snippet}），不屬此 Referral",
+                }
+            )
+            continue
+
+        # Layer 2: Persistent Completed / Non-Actionable Referral Cache
         cached = store.get(entry_key) if (store and entry_key) else None
         if cached is not None:
+            if cached.get("source") == "word_no_mitigation":
+                mit_snippet = _short_mitigation(cached.get("mitigation", ""))
+                mit_note = f"（{mit_snippet}）" if mit_snippet else ""
+                res.ignored_referrals.append(
+                    {
+                        "key": entry_key,
+                        "label": label,
+                        "item_no": rec.item_no,
+                        "case_no": rec.case_no,
+                        "source": "cache",
+                        "completion_date": "",
+                        "doc_name": cached.get("doc_name", ""),
+                        "mitigation": cached.get("mitigation", ""),
+                        "reason": f"名單記錄無須承辦商施工{mit_note}，不屬此 Referral",
+                    }
+                )
+                continue
             c_date = parse_date_flexible(cached.get("completion_date", ""))
             m_date = parse_date_flexible(cached.get("doc_mtime_date", ""))
             should_ignore, caution = _is_completed_before_target(c_date, m_date, target_date)
@@ -1086,13 +1334,14 @@ def evaluate_tree_referrals(
                         continue
                     if tid in scanned_trees:
                         word_match = scanned_trees[tid]
-                        # Persist ALL trees with After photos discovered in this confirmed Referral Word
+                        # Persist ALL completed / no-mitigation trees discovered in this confirmed Referral Word
                         if store is not None:
                             batch: list[dict[str, Any]] = []
                             for found_tid, info in scanned_trees.items():
                                 k = make_referral_entry_key(rec.item_no, rec.case_no, found_tid)
                                 if not k:
                                     continue
+                                is_no_mit = bool(info.get("no_mitigation")) and not bool(info.get("has_after_photo"))
                                 batch.append(
                                     {
                                         "key": k,
@@ -1100,12 +1349,13 @@ def evaluate_tree_referrals(
                                         "case_no": rec.case_no,
                                         "estate": rec.estate,
                                         "tree_id": found_tid,
-                                        "completion_date": info.get("completion_date", ""),
+                                        "completion_date": "" if is_no_mit else info.get("completion_date", ""),
                                         "doc_name": info.get("doc_name", doc_path.name),
                                         "doc_path": info.get("doc_path", str(doc_path)),
                                         "doc_mtime": info.get("doc_mtime", ""),
                                         "doc_mtime_date": info.get("doc_mtime_date", ""),
-                                        "source": "word_after_photo",
+                                        "mitigation": info.get("mitigation", ""),
+                                        "source": "word_no_mitigation" if is_no_mit else "word_after_photo",
                                         "detected_at": _now_str(),
                                         "detected_by": detected_by,
                                     }
@@ -1114,6 +1364,22 @@ def evaluate_tree_referrals(
                         break
 
         if word_match is not None:
+            if word_match.get("no_mitigation") and not word_match.get("has_after_photo"):
+                mit_snippet = _short_mitigation(word_match.get("mitigation", ""))
+                res.ignored_referrals.append(
+                    {
+                        "key": entry_key,
+                        "label": label,
+                        "item_no": rec.item_no,
+                        "case_no": rec.case_no,
+                        "source": "word_no_mitigation",
+                        "completion_date": "",
+                        "doc_name": word_match.get("doc_name", ""),
+                        "mitigation": word_match.get("mitigation", ""),
+                        "reason": f"Word 標記無須承辦商施工（{mit_snippet}），不屬此 Referral",
+                    }
+                )
+                continue
             w_date = parse_date_flexible(word_match.get("completion_date", ""))
             m_date = parse_date_flexible(word_match.get("doc_mtime_date", ""))
             should_ignore, caution = _is_completed_before_target(w_date, m_date, target_date)

@@ -177,7 +177,7 @@
           `<span class="badge badge-nonroutine">非 Routine</span>`;
         const ignoredBadge =
           t.category === "routine" && t.ignored_referrals && t.ignored_referrals.length
-            ? ` <span class="badge badge-ignored" title="已透過完工紀錄或 Word After 相片排除舊 Referral">已略過舊 Ref</span>`
+            ? ` <span class="badge badge-ignored" title="已透過完工紀錄、Word After 相片或無須承辦商施工規則排除 Referral">已略過 Ref</span>`
             : "";
         const tramWarn = t.tree_id && !t.in_tram ? ` <span class="badge badge-edited">TRAM 查無此樹</span>` : "";
         const disabledAttr = !t.tree_id ? "disabled" : "";
@@ -277,9 +277,9 @@
       const tm = data.timings || {};
       if ($("inspectVerifyNote") && (totalIgnored > 0 || (rv.newly_recorded || 0) > 0 || tm.total_s >= 5)) {
         const parts = [];
-        if (rv.ignored_via_excel > 0) parts.push(`Excel 已標記完工 ${rv.ignored_via_excel} 筆`);
-        if (rv.ignored_via_cache > 0) parts.push(`已完工名單自動略過 ${rv.ignored_via_cache} 筆`);
-        if (rv.ignored_via_word > 0) parts.push(`即時掃描 Word After 相片略過 ${rv.ignored_via_word} 筆`);
+        if (rv.ignored_via_excel > 0) parts.push(`Excel 規則略過 ${rv.ignored_via_excel} 筆`);
+        if (rv.ignored_via_cache > 0) parts.push(`忽略名單自動略過 ${rv.ignored_via_cache} 筆`);
+        if (rv.ignored_via_word > 0) parts.push(`即時掃描 Word 略過 ${rv.ignored_via_word} 筆`);
         if (rv.newly_recorded > 0) parts.push(`本次新寫入忽略名單 ${rv.newly_recorded} 筆`);
         const timingStr = typeof tm.total_s === "number"
           ? `（耗時 ${tm.total_s}s：Ref表 ${tm.referral_excel_s ?? 0}s・TRAM ${tm.tram_s ?? 0}s・Word ${tm.word_verify_s ?? 0}s）`
@@ -466,7 +466,11 @@
       } else {
         tbody.innerHTML = entries
           .map((e) => {
-            const compDisp = e.completion_date || (e.doc_mtime_date ? `檔案:${e.doc_mtime_date}` : "未填");
+            const isNoMit = e.source === "word_no_mitigation";
+            const compDisp = isNoMit
+              ? "無須施工"
+              : (e.completion_date || (e.doc_mtime_date ? `檔案:${e.doc_mtime_date}` : "未填"));
+            const compTitle = isNoMit && e.mitigation ? ` title="${esc(e.mitigation)}"` : "";
             const actionTd = isAdmin
               ? `<td><button class="btn btn-outline btn-sm btn-del-ref" data-key="${esc(e.key)}">刪除</button></td>`
               : "";
@@ -476,7 +480,7 @@
                 <td>${esc(e.case_no || "—")}</td>
                 <td><strong>${esc(e.tree_id)}</strong></td>
                 <td>${esc(e.estate || "—")}</td>
-                <td>${esc(compDisp)}</td>
+                <td${compTitle}>${esc(compDisp)}</td>
                 <td title="${esc(e.doc_path || "")}">${esc(e.doc_name || "—")}</td>
                 <td>${esc(e.detected_at || "")}</td>
                 ${actionTd}

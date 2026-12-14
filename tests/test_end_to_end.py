@@ -1641,3 +1641,198 @@ def test_v24_yau_mei_a4_zoom_and_a1_ocr_scale(tmp_path: Path, monkeypatch):
     doc.close()
 
 
+def test_no_mitigation_classifier_matches_housing_work_order():
+    """Verify non-frontline referral mitigations match Housing Work Order (_no_mitigation) rules."""
+    from referral_verifier import (
+        is_excel_recommendation_no_mitigation,
+        is_no_mitigation_required,
+    )
+
+    non_actionable = [
+        "No mitigation measure is required",
+        "Keep close monitoring",
+        "Keep routine monitoring",
+        "Continue to monitor the tree's overall condition.",
+        "Keep close monitoring, Other: Laboratory analysis",
+        "Refer to 2026/10/08_Routine inspection",
+        "Refer to case: TMU-KWS-H/PMG-2026-003",
+        "Refer to TMU-KE-PS-2026-04",
+        "Tree removal by PSA",
+        "Pruning by PSA",
+        "Undersized Tree removal conducted by PSA (Refer to AS-KWS-PT-2026-008)",
+        "Undersize Tree removal (Including tree stump removal) by EMO",
+        "Other: Watering by EMO; Keep close monitoring",
+    ]
+    for text in non_actionable:
+        assert is_no_mitigation_required(text) is True, f"Expected non-actionable: {text}"
+
+    actionable = [
+        "",
+        "Tree pruning",
+        "Tree pruning (Crown cleaning)",
+        "Tree pruning and keep close monitoring",
+        "Tree pruning (Refer to routine inspection)",
+        "Tree removal (Including tree stump removal)",
+        "1. Handpicking of larvae/pupa, 2. Wrapping tree trunk with tree tape, 3. Apply pesticides",
+        "Removal of ineffective tree staking",
+    ]
+    for text in actionable:
+        assert is_no_mitigation_required(text) is False, f"Expected actionable: {text}"
+
+    # Multi-tree Excel recommendation containing both frontline work and by-PSA must defer to Word per-tree check
+    assert is_excel_recommendation_no_mitigation("T001: Tree pruning; T002: Tree removal by PSA") is False
+    assert is_excel_recommendation_no_mitigation("Keep close monitoring") is True
+    assert is_excel_recommendation_no_mitigation("Refer to TMU-KE-PS-2026-04") is True
+
+
+def test_referral_docx_and_eval_ignore_non_actionable_mitigations(tmp_path: Path):
+    """Trees with monitoring / refer-to / by-PSA / no-mitigation in Referral Word or Excel are treated as not belonging to that Referral."""
+    from data_sources import ReferralRecord
+    from referral_verifier import (
+        CompletedReferralStore,
+        ReferralCaseFolderIndex,
+        evaluate_tree_referrals,
+        inspect_referral_docx,
+    )
+
+    ref_root = tmp_path / "#Referral List"
+    case_dir = ref_root / "KS0301 Kai Yip Estate"
+    case_dir.mkdir(parents=True)
+    docx_path = case_dir / "TSC_Form 03_KY-2026-301.docx"
+
+    img_xml = "<w:drawing><a:blip/></w:drawing>"
+    # Summary table (with Proposed mitigation measures + multiline paragraph) + continuation table + Photo table
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        "<w:body>"
+        "<w:tbl>"
+        "<w:tr>"
+        "<w:tc><w:p><w:r><w:t>Tree ID</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Tree Species</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Proposed mitigation measures</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Date of Completion</w:t></w:r></w:p></w:tc>"
+        "</w:tr>"
+        "<w:tr>"
+        "<w:tc><w:p><w:r><w:t>KY-T0101</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Ficus</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Keep close</w:t></w:r></w:p><w:p><w:r><w:t>monitoring</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t></w:t></w:r></w:p></w:tc>"
+        "</w:tr>"
+        "<w:tr>"
+        "<w:tc><w:p><w:r><w:t>KY-T0102</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Ficus</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Refer to case: TMU-KE-PS-2026-04</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t></w:t></w:r></w:p></w:tc>"
+        "</w:tr>"
+        "<w:tr>"
+        "<w:tc><w:p><w:r><w:t>KY-T0103</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Ficus</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Tree pruning and keep close monitoring</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t></w:t></w:r></w:p></w:tc>"
+        "</w:tr>"
+        "</w:tbl>"
+        # Split continuation summary table without repeated header row
+        "<w:tbl>"
+        "<w:tr>"
+        "<w:tc><w:p><w:r><w:t>KY-T0104</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Ficus</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Undersized Tree removal conducted by PSA</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t></w:t></w:r></w:p></w:tc>"
+        "</w:tr>"
+        "<w:tr>"
+        "<w:tc><w:p><w:r><w:t>KY-T0105</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Ficus</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Tree pruning</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>10/11/2026</w:t></w:r></w:p></w:tc>"
+        "</w:tr>"
+        "</w:tbl>"
+        # Photos showing the Mitigations table (only KY-T0105 has an After photo)
+        "<w:tbl>"
+        "<w:tr><w:tc><w:p><w:r><w:t>Tree ID</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Before</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>After</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Completion Date</w:t></w:r></w:p></w:tc></w:tr>"
+        f"<w:tr><w:tc><w:p><w:r><w:t>KY-T0105</w:t></w:r></w:p></w:tc>"
+        f"<w:tc><w:p><w:r>{img_xml}</w:r></w:p></w:tc>"
+        f"<w:tc><w:p><w:r>{img_xml}</w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>10/11/2026</w:t></w:r></w:p></w:tc></w:tr>"
+        "</w:tbl>"
+        "</w:body></w:document>"
+    )
+    with zipfile.ZipFile(docx_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", doc_xml.encode("utf-8"))
+
+    scanned = inspect_referral_docx(docx_path)
+    assert scanned["KY-T0101"]["no_mitigation"] is True
+    assert scanned["KY-T0101"]["has_after_photo"] is False
+    assert scanned["KY-T0102"]["no_mitigation"] is True
+    assert scanned["KY-T0104"]["no_mitigation"] is True
+    # KY-T0103 has real pruning work + no After photo -> must NOT be in scanned
+    assert "KY-T0103" not in scanned
+    # KY-T0105 has After photo -> has_after_photo=True, no_mitigation=False
+    assert scanned["KY-T0105"]["has_after_photo"] is True
+    assert scanned["KY-T0105"]["no_mitigation"] is False
+
+    # Evaluate via evaluate_tree_referrals (even when target_date == referral_date < doc_mtime_date!)
+    store = CompletedReferralStore(tmp_path / "store")
+    fidx = ReferralCaseFolderIndex(str(ref_root))
+
+    def _rec(tid: str, recommendation: str = "Tree pruning & monitoring") -> ReferralRecord:
+        return ReferralRecord(
+            item_no="KS0301",
+            date_of_referral="12/11/2026",
+            estate="Kai Yip Estate",
+            case_no="KY-2026-301",
+            tree_no=tid,
+            recommendation=recommendation,
+        )
+
+    # 1. Word-level no_mitigation: ignored unconditionally even on same date as referral
+    ev1 = evaluate_tree_referrals(
+        tree_id="KY-T0101",
+        ref_matches=[_rec("KY-T0101")],
+        target_date=date(2026, 11, 12),
+        folder_index=fidx,
+        store=store,
+    )
+    assert ev1.active_referrals == []
+    assert len(ev1.ignored_referrals) == 1
+    assert ev1.ignored_referrals[0]["source"] == "word_no_mitigation"
+
+    # 2. Cached word_no_mitigation: hits cache without folder_index, still ignored unconditionally
+    ev1_cached = evaluate_tree_referrals(
+        tree_id="KY-T0102",
+        ref_matches=[_rec("KY-T0102")],
+        target_date=date(2026, 11, 12),
+        folder_index=None,
+        store=store,
+    )
+    assert ev1_cached.active_referrals == []
+    assert len(ev1_cached.ignored_referrals) == 1
+    assert ev1_cached.ignored_referrals[0]["source"] == "cache"
+    assert "無須承辦商施工" in ev1_cached.ignored_referrals[0]["reason"]
+
+    # 3. Tree with real pruning + monitoring stays active Referral until After photo
+    ev3 = evaluate_tree_referrals(
+        tree_id="KY-T0103",
+        ref_matches=[_rec("KY-T0103")],
+        target_date=date(2026, 11, 15),
+        folder_index=fidx,
+        store=store,
+    )
+    assert len(ev3.active_referrals) == 1
+    assert ev3.ignored_referrals == []
+
+    # 4. Excel-level Recommendation = "Keep close monitoring" ignored at Layer 1 without Word
+    ev_excel = evaluate_tree_referrals(
+        tree_id="KY-T0200",
+        ref_matches=[_rec("KY-T0200", recommendation="Keep close monitoring")],
+        target_date=date(2026, 11, 12),
+        folder_index=None,
+        store=None,
+    )
+    assert ev_excel.active_referrals == []
+    assert len(ev_excel.ignored_referrals) == 1
+    assert ev_excel.ignored_referrals[0]["source"] == "excel_no_mitigation"
