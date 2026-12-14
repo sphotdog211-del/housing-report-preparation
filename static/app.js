@@ -360,6 +360,9 @@
             ? `<div class="estate-sub" style="color:#64748b;">診斷：${esc(r.pdf_diagnostics.join(" ｜ "))}</div>`
             : "";
         const dlUrl = `./api/jobs/${encodeURIComponent(jobId)}/download/${encodeURIComponent(r.filename)}`;
+        const fillPhotoBtn = r.housing_card_key
+          ? `<a class="btn btn-primary" href="/apps/completion-report-module/?mode=housing_routine&housing_card=${encodeURIComponent(r.housing_card_key)}" title="一鍵帶入這份 Routine Form 3 草稿到完工報告模組填相">前往填相 ↗</a>`
+          : "";
         return `
           <div class="job-item ok">
             <div>
@@ -369,7 +372,10 @@
               ${warns.length ? `<div class="estate-sub" style="color:#92400e;">⚠ ${esc(warns.join(" ｜ "))}</div>` : ""}
               ${diagLine}
             </div>
-            <a class="btn btn-outline" href="${dlUrl}">下載 .docx</a>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              ${fillPhotoBtn}
+              <a class="btn btn-outline" href="${dlUrl}">下載 .docx</a>
+            </div>
           </div>`;
       }
       const cls = r.status === "blocked" ? "blocked" : "skipped";

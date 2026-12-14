@@ -1836,3 +1836,57 @@ def test_referral_docx_and_eval_ignore_non_actionable_mitigations(tmp_path: Path
     assert ev_excel.active_referrals == []
     assert len(ev_excel.ignored_referrals) == 1
     assert ev_excel.ignored_referrals[0]["source"] == "excel_no_mitigation"
+
+
+def test_routine_housing_card_saved_on_generate(tmp_path: Path):
+    import json
+
+    cards_dir = tmp_path / "housing_cards"
+    app = create_app(
+        data_dir=tmp_path / "prep_data",
+        portal_secret="",
+        housing_cards_dir=cards_dir,
+    )
+    client = app.test_client()
+
+    r = client.post(
+        "/api/generate",
+        json={
+            "date": "2026-12-14",
+            "save_to_server": False,
+            "estates": [
+                {
+                    "estate_english": "Shek Kip Mei Estate",
+                    "estate_chinese": "石硤尾邨",
+                    "estate_prefix": "SKM",
+                    "tree_ids": ["SKM-T001", "SKM-T002"],
+                    "save_mode": "normal",
+                }
+            ],
+        },
+    )
+    assert r.status_code == 200
+    job_id = r.get_json()["job_id"]
+
+    jr = {}
+    for _ in range(50):
+        jr = client.get(f"/api/jobs/{job_id}").get_json()
+        if jr["status"] in ("done", "error"):
+            break
+        time.sleep(0.1)
+    assert jr["status"] == "done", jr
+    res0 = jr["results"][0]
+    assert res0["status"] == "success"
+    card_key = res0["housing_card_key"]
+    assert card_key == "ROUTINE_20261214_SKM"
+
+    card_dir = cards_dir / card_key
+    assert (card_dir / "card.json").is_file()
+    assert (card_dir / "form3_draft.docx").is_file()
+    card = json.loads((card_dir / "card.json").read_text(encoding="utf-8"))
+    assert card["card_type"] == "routine"
+    assert card["estate_en"] == "Shek Kip Mei Estate"
+    assert card["estate_zh"] == "石硤尾邨"
+    assert card["work_date"] == "2026-12-14"
+    assert [t["tree_id"] for t in card["trees"]] == ["SKM-T001", "SKM-T002"]
+

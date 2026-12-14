@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import threading
 import time
 import traceback
@@ -56,7 +57,7 @@ from referral_verifier import (
 APP_DIR = Path(__file__).resolve().parent
 APP_ID = "housing-report-preparation"
 APP_NAME = "Form 3 Routine Report"
-APP_VERSION = "v2.4"
+APP_VERSION = "v2.5"
 DEFAULT_PORT = 8768
 DEFAULT_TEMPLATE_PATH = APP_DIR / "templates_docx" / "TSC_Form_03_Blank_Template.docx"
 
@@ -70,6 +71,86 @@ def _resolve_data_dir() -> Path:
     d = APP_DIR / "web_data"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def _resolve_housing_cards_dir(explicit: Path | None = None) -> Path | None:
+    if explicit is not None:
+        return explicit.resolve()
+    custom = os.environ.get("HOUSING_CARDS_DIR", "").strip()
+    if custom:
+        return Path(custom).resolve()
+    env_dir = os.environ.get("INTRANET_DATA_DIR", "").strip()
+    if env_dir:
+        return (Path(env_dir) / "housing_cards").resolve()
+    return None
+
+
+def _save_routine_housing_card(
+    cards_dir: Path,
+    *,
+    docx_bytes: bytes,
+    download_name: str,
+    estate_english: str,
+    estate_chinese: str,
+    estate_prefix: str,
+    work_date: date,
+    tree_rows: list[dict[str, str]],
+    saved_server_path: str,
+    photo_root: str,
+    username: str,
+) -> str:
+    """Atomically save a Routine Form 3 draft card for 1-click import into Completion Report Module."""
+    slug = re.sub(r"[^A-Z0-9]+", "", (estate_prefix or estate_english).strip().upper())[:18] or "ESTATE"
+    canonical = f"ROUTINE_{work_date.strftime('%Y%m%d')}_{slug}"
+    card_dir = cards_dir / canonical
+    card_dir.mkdir(parents=True, exist_ok=True)
+
+    draft_tmp = card_dir / f".form3_draft.{uuid.uuid4().hex[:8]}.tmp"
+    draft_dest = card_dir / "form3_draft.docx"
+    try:
+        draft_tmp.write_bytes(docx_bytes)
+        os.replace(draft_tmp, draft_dest)
+    except Exception:
+        draft_tmp.unlink(missing_ok=True)
+        raise
+
+    meta = {
+        "card_type": "routine",
+        "canonical_order_no": canonical,
+        "display_order_no": f"Routine {work_date.strftime('%Y-%m-%d')} {estate_prefix or estate_english}".strip(),
+        "file_no": "",
+        "case_no": "",
+        "contract_no": "",
+        "estate_en": estate_english.strip(),
+        "estate_zh": estate_chinese.strip(),
+        "estate_prefix": estate_prefix.strip(),
+        "work_date": work_date.isoformat(),
+        "source_filename": download_name,
+        "draft_docx": "form3_draft.docx",
+        "saved_server_path": saved_server_path,
+        "photo_root": photo_root,
+        "trees": [
+            {
+                "tree_id": str(t.get("tree_id") or "").strip(),
+                "species": str(t.get("species") or "").strip(),
+                "work_label": "Routine Tree Maintenance",
+            }
+            for t in tree_rows
+            if str(t.get("tree_id") or "").strip()
+        ],
+        "submitted_by": username,
+        "updated_at": _now_str(),
+        "source_app": APP_ID,
+    }
+    meta_tmp = card_dir / f".card.{uuid.uuid4().hex[:8]}.tmp"
+    meta_dest = card_dir / "card.json"
+    try:
+        meta_tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(meta_tmp, meta_dest)
+    except Exception:
+        meta_tmp.unlink(missing_ok=True)
+        raise
+    return canonical
 
 
 def _now_str() -> str:
@@ -103,6 +184,7 @@ def create_app(
     *,
     portal_secret: str | None = None,
     portal_internal_url: str | None = None,
+    housing_cards_dir: Path | None = None,
 ) -> Flask:
     app = Flask(
         __name__,
@@ -113,6 +195,7 @@ def create_app(
 
     store_dir = data_dir or _resolve_data_dir()
     store_dir.mkdir(parents=True, exist_ok=True)
+    resolved_housing_cards = _resolve_housing_cards_dir(housing_cards_dir)
     set_ocr_cache_dir(store_dir / "ocr_cache")
     jobs_dir = store_dir / "jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
@@ -370,6 +453,25 @@ def create_app(
                     os.replace(tmp_s, server_dest)
                     saved_server_path = str(server_dest)
 
+                housing_card_key = ""
+                if resolved_housing_cards is not None:
+                    try:
+                        housing_card_key = _save_routine_housing_card(
+                            resolved_housing_cards,
+                            docx_bytes=local_out.read_bytes(),
+                            download_name=download_name,
+                            estate_english=estate_eng,
+                            estate_chinese=estate_chi,
+                            estate_prefix=estate_prefix,
+                            work_date=work_date,
+                            tree_rows=tree_rows,
+                            saved_server_path=saved_server_path,
+                            photo_root=cfg.get("photo_root", ""),
+                            username=job["username"],
+                        )
+                    except Exception as card_exc:
+                        print(f"[generate] routine housing card save skipped: {card_exc}", flush=True)
+
                 t_est_s = round(time.time() - t_est0, 2)
                 print(
                     f"[generate] {estate_eng} trees={len(tree_rows)} crops={len(plan_res.crops)} "
@@ -400,6 +502,7 @@ def create_app(
                         "missing_in_pdf": plan_res.missing_trees,
                         "pdf_diagnostics": diagnostics,
                         "saved_server_path": saved_server_path,
+                        "housing_card_key": housing_card_key,
                         "note": overwrite_note,
                     }
                 )
