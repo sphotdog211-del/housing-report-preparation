@@ -13,6 +13,7 @@
       <h1>Form 3 Routine Report 準備工具 <span class="ver-badge">{{ version }}</span></h1>
     </div>
     <div class="topbar-right">
+      <span id="ck-tour-mount"></span>
       <span class="user-pill">使用者：<strong>{{ username }}</strong>（{{ role }}）</span>
       <button id="btnToggleCompletedRefs" class="btn btn-outline">
         已完工 Referral 名單 (<span id="completedRefCount">0</span>)
@@ -197,5 +198,6 @@
   </main>
 
   <script src="./static/app.js?v={{ version }}"></script>
+  <script src="/tutorial-tour.js" data-auto-tour-app="housing-report-preparation" defer></script>
 </body>
 </html>
