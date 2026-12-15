@@ -1890,3 +1890,149 @@ def test_routine_housing_card_saved_on_generate(tmp_path: Path):
     assert card["work_date"] == "2026-12-14"
     assert [t["tree_id"] for t in card["trees"]] == ["SKM-T001", "SKM-T002"]
 
+
+def test_resolve_completion_report_dir_strategy_a(tmp_path: Path):
+    """Strategy A: reuse existing month/region/estate folder, or clone previous month's numbered folder name."""
+    from data_sources import resolve_completion_report_dir
+
+    root = tmp_path / "Completion Report"
+    prev_cfk = root / "2026-09" / "KE" / "1 - Choi Fook Estate"
+    prev_yat = root / "2026-09" / "KE" / "12 - Yau Tong Estate"
+    cur_cfk = root / "2026-10" / "KE" / "1 - Choi Fook Estate"
+    prev_cfk.mkdir(parents=True)
+    prev_yat.mkdir(parents=True)
+    cur_cfk.mkdir(parents=True)
+
+    # 1. Existing folder in target month
+    res_exist = resolve_completion_report_dir(
+        root,
+        date(2026, 10, 15),
+        estate_english="Choi Fook Estate",
+        estate_chinese="彩福邨",
+        estate_prefix="CFK",
+        region="KE",
+        mode="hierarchy",
+        create_if_missing=False,
+    )
+    assert res_exist.status == "existing"
+    assert res_exist.target_dir == cur_cfk
+    assert res_exist.relative_path == "2026-10/KE/1 - Choi Fook Estate"
+
+    # 2. Missing in 2026-10, clone '12 - Yau Tong Estate' from 2026-09 (even without region hint!)
+    res_preview = resolve_completion_report_dir(
+        root,
+        date(2026, 10, 15),
+        estate_english="Yau Tong Estate",
+        estate_chinese="油塘邨",
+        estate_prefix="YAT",
+        region="",
+        mode="hierarchy",
+        create_if_missing=False,
+    )
+    assert res_preview.status == "clone_from_prev"
+    assert res_preview.source_month == "2026-09"
+    assert res_preview.target_dir == root / "2026-10" / "KE" / "12 - Yau Tong Estate"
+    assert not res_preview.target_dir.exists()
+
+    res_create = resolve_completion_report_dir(
+        root,
+        date(2026, 10, 15),
+        estate_english="Yau Tong Estate",
+        estate_chinese="油塘邨",
+        estate_prefix="YAT",
+        region="",
+        mode="hierarchy",
+        create_if_missing=True,
+    )
+    assert res_create.status == "created_from_prev"
+    assert res_create.target_dir == root / "2026-10" / "KE" / "12 - Yau Tong Estate"
+    assert res_create.target_dir.is_dir()
+
+    # 3. Entirely new month 2026-11 clones from 2026-10 (newest prior month)
+    res_nov = resolve_completion_report_dir(
+        root,
+        date(2026, 11, 2),
+        estate_english="Choi Fook Estate",
+        estate_prefix="CFK",
+        mode="hierarchy",
+        create_if_missing=True,
+    )
+    assert res_nov.status == "created_from_prev"
+    assert res_nov.source_month == "2026-10"
+    assert res_nov.target_dir == root / "2026-11" / "KE" / "1 - Choi Fook Estate"
+    assert res_nov.target_dir.is_dir()
+
+    # 4. Brand new estate never seen before falls back cleanly using region + estate name
+    res_new = resolve_completion_report_dir(
+        root,
+        date(2026, 11, 2),
+        estate_english="Hoi Tat Estate (Phase 1)",
+        region="KWS",
+        mode="hierarchy",
+        create_if_missing=True,
+    )
+    assert res_new.status == "created_fallback"
+    assert res_new.target_dir == root / "2026-11" / "KWS" / "Hoi Tat Estate (Phase 1)"
+    assert res_new.target_dir.is_dir()
+
+
+def test_hierarchy_output_end_to_end_saves_and_links_housing_card(tmp_path: Path):
+    """End-to-end: hierarchy output_mode saves into <root>/2026-11/KE/1 - Choi Fook Estate and records path in card.json."""
+    comp_root = tmp_path / "Completion Report"
+    (comp_root / "2026-10" / "KE" / "1 - Choi Fook Estate").mkdir(parents=True)
+    cards_dir = tmp_path / "housing_cards"
+    app = create_app(data_dir=tmp_path / "app_data", portal_secret="", housing_cards_dir=cards_dir)
+    client = app.test_client()
+
+    r_cfg = client.post(
+        "/api/settings",
+        json={"output_dir": str(comp_root), "output_mode": "hierarchy"},
+    )
+    assert r_cfg.status_code == 200
+    assert r_cfg.get_json()["settings"]["output_mode"] == "hierarchy"
+
+    r_gen = client.post(
+        "/api/generate",
+        json={
+            "date": "2026-11-05",
+            "save_to_server": True,
+            "estates": [
+                {
+                    "estate_english": "Choi Fook Estate",
+                    "estate_chinese": "彩福邨",
+                    "estate_prefix": "CFK",
+                    "estate_region": "KE",
+                    "tree_ids": ["CFK-T001"],
+                    "save_mode": "normal",
+                }
+            ],
+        },
+    )
+    assert r_gen.status_code == 200
+    job_id = r_gen.get_json()["job_id"]
+    jr = {}
+    for _ in range(50):
+        jr = client.get(f"/api/jobs/{job_id}").get_json()
+        if jr["status"] in ("done", "error"):
+            break
+        time.sleep(0.1)
+    assert jr["status"] == "done", jr
+    res0 = jr["results"][0]
+    assert res0["status"] == "success"
+    expected_dir = comp_root / "2026-11" / "KE" / "1 - Choi Fook Estate"
+    expected_file = expected_dir / res0["filename"]
+    assert expected_file.is_file()
+    assert res0["saved_server_path"] == str(expected_file)
+    assert res0["output_resolution"]["relative_path"] == "2026-11/KE/1 - Choi Fook Estate"
+    assert res0["output_resolution"]["source_month"] == "2026-10"
+
+    # Housing card carries the exact saved_server_path & estate_region for completion-report-module
+    import json
+
+    card = json.loads((cards_dir / res0["housing_card_key"] / "card.json").read_text(encoding="utf-8"))
+    assert card["saved_server_path"] == str(expected_file)
+    assert card["estate_region"] == "KE"
+    assert card["output_mode"] == "hierarchy"
+    assert card["output_root"] == str(comp_root)
+
+

@@ -1334,3 +1334,340 @@ def collect_tram_pdfs_multi(estate_dirs: list[Path], max_depth: int = 3) -> list
                 queue.append((sub, depth + 1))
     return pdfs
 
+
+# ── Hierarchical Completion Report Output Resolver (Month / Region / Estate) ──
+
+_MONTH_DIR_RE = re.compile(r"^(\d{4})[-_](\d{1,2})(?:月)?$")
+_LEADING_NUM_RE = re.compile(r"^\s*\d+\s*[-._－—–、)]\s*")
+_INVALID_WIN_DIR_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+
+@dataclass
+class CompletionOutputResolution:
+    target_dir: Path | None
+    relative_path: str = ""
+    mode: str = "flat"  # "flat" | "hierarchy"
+    status: str = "none"  # "none" | "flat" | "existing" | "clone_from_prev" | "created_from_prev" | "new_fallback" | "created_fallback"
+    month_folder: str = ""
+    region_folder: str = ""
+    estate_folder: str = ""
+    source_month: str = ""
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target_dir": str(self.target_dir) if self.target_dir else "",
+            "relative_path": self.relative_path,
+            "mode": self.mode,
+            "status": self.status,
+            "month_folder": self.month_folder,
+            "region_folder": self.region_folder,
+            "estate_folder": self.estate_folder,
+            "source_month": self.source_month,
+            "note": self.note,
+        }
+
+
+def _list_subdirs_cached(parent: Path, dir_cache: dict[str, list[Path]] | None) -> list[Path]:
+    key = str(parent)
+    if dir_cache is not None and key in dir_cache:
+        return dir_cache[key]
+    out: list[Path] = []
+    try:
+        if parent.is_dir():
+            with os.scandir(parent) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(".") or name.startswith("~") or name.startswith("_"):
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            out.append(Path(entry.path))
+                    except OSError:
+                        continue
+            out.sort(key=lambda p: p.name.lower())
+    except OSError:
+        out = []
+    if dir_cache is not None:
+        dir_cache[key] = out
+    return out
+
+
+def _strip_estate_suffix(norm_str: str) -> str:
+    s = norm_str
+    for suf in ("estate", "court", "garden", "headquarters", "邨", "苑"):
+        if s.endswith(suf) and len(s) > len(suf) + 1:
+            s = s[: -len(suf)]
+    return s
+
+
+def _score_completion_estate_folder(
+    folder_name: str,
+    *,
+    estate_english: str,
+    estate_chinese: str = "",
+    estate_prefix: str = "",
+) -> int:
+    """Score how well a Completion Report subfolder (e.g. '1 - Choi Fook Estate') matches an estate."""
+    stripped = _LEADING_NUM_RE.sub("", folder_name).strip()
+    cand_norm = _norm_key(stripped)
+    if not cand_norm:
+        return 0
+
+    eng_raw = (estate_english or "").strip()
+    eng_no_paren = re.sub(r"\([^)]*\)", "", eng_raw).strip()
+    eng_norm = _norm_key(eng_raw)
+    eng_base_norm = _norm_key(eng_no_paren)
+    chi_norm = _norm_key(estate_chinese)
+    pref_norm = _norm_key(estate_prefix)
+
+    # 1. Exact normalized English / Chinese match
+    if eng_norm and cand_norm == eng_norm:
+        return 100
+    if chi_norm and cand_norm == chi_norm:
+        return 98
+    if eng_base_norm and cand_norm == eng_base_norm:
+        return 94
+
+    # 2. Match ignoring trailing 'Estate' / 'Court' / '邨' / '苑'
+    cand_core = _strip_estate_suffix(cand_norm)
+    eng_core = _strip_estate_suffix(eng_base_norm or eng_norm)
+    if eng_core and len(eng_core) >= 3 and cand_core == eng_core:
+        return 88
+
+    # 3. Exact estate prefix folder (e.g. '1 - CFK')
+    if pref_norm and len(pref_norm) >= 2 and cand_norm == pref_norm:
+        return 82
+
+    # 4. Safe substring match for phase-qualified names (e.g. 'Pak Tin Estate' vs 'Pak Tin Estate (Phases 4,5)')
+    cand_no_paren = _norm_key(re.sub(r"\([^)]*\)", "", stripped).strip())
+    if eng_base_norm and len(eng_base_norm) >= 6 and cand_no_paren and len(cand_no_paren) >= 6:
+        if eng_base_norm == cand_no_paren:
+            return 90
+        if eng_base_norm in cand_no_paren or cand_no_paren in eng_base_norm:
+            return 72
+    if chi_norm and len(chi_norm) >= 2 and chi_norm in cand_norm:
+        return 70
+
+    return 0
+
+
+def _search_estate_in_month_dir(
+    month_dir: Path,
+    *,
+    estate_english: str,
+    estate_chinese: str,
+    estate_prefix: str,
+    preferred_region: str,
+    dir_cache: dict[str, list[Path]] | None,
+) -> tuple[str, Path] | None:
+    """Search `<month_dir>/<region>/<estate_folder>` (or direct children) for the best matching estate folder.
+
+    Returns `(region_folder_name, matched_estate_dir)` or None.
+    """
+    level1 = _list_subdirs_cached(month_dir, dir_cache)
+    if not level1:
+        return None
+
+    pref_reg_norm = _norm_key(preferred_region)
+    ordered_regions: list[Path] = []
+    other_regions: list[Path] = []
+    for d in level1:
+        if pref_reg_norm and _norm_key(d.name) == pref_reg_norm:
+            ordered_regions.append(d)
+        else:
+            other_regions.append(d)
+
+    best: tuple[int, str, Path] | None = None
+
+    # Search inside region subfolders first (preferred region first)
+    for reg_dir in ordered_regions + other_regions:
+        is_pref = bool(pref_reg_norm and _norm_key(reg_dir.name) == pref_reg_norm)
+        for est_dir in _list_subdirs_cached(reg_dir, dir_cache):
+            score = _score_completion_estate_folder(
+                est_dir.name,
+                estate_english=estate_english,
+                estate_chinese=estate_chinese,
+                estate_prefix=estate_prefix,
+            )
+            if score <= 0:
+                continue
+            adj = score + (5 if is_pref else 0)
+            if best is None or adj > best[0]:
+                best = (adj, reg_dir.name, est_dir)
+
+    if best is not None:
+        return (best[1], best[2])
+
+    # Fallback: check direct children of month_dir (in case no region subfolder exists)
+    for est_dir in level1:
+        score = _score_completion_estate_folder(
+            est_dir.name,
+            estate_english=estate_english,
+            estate_chinese=estate_chinese,
+            estate_prefix=estate_prefix,
+        )
+        if score > 0 and (best is None or score > best[0]):
+            best = (score, "", est_dir)
+
+    if best is not None:
+        return (best[1], best[2])
+    return None
+
+
+def _sanitize_folder_segment(name: str) -> str:
+    cleaned = _INVALID_WIN_DIR_CHARS_RE.sub(" ", (name or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    return cleaned or "Unknown Estate"
+
+
+def resolve_completion_report_dir(
+    root_dir: Path | None,
+    work_date: date,
+    *,
+    estate_english: str,
+    estate_chinese: str = "",
+    estate_prefix: str = "",
+    region: str = "",
+    mode: str = "flat",
+    create_if_missing: bool = False,
+    dir_cache: dict[str, list[Path]] | None = None,
+) -> CompletionOutputResolution:
+    """Resolve the target Completion Report directory for an estate and date.
+
+    - mode == 'flat': returns root_dir directly (legacy single-folder behavior).
+    - mode == 'hierarchy': resolves `<root>/<YYYY-MM>/<KE|KWS>/<N - Estate Name>` using Strategy A:
+        1. If the estate folder already exists in the target month, use it.
+        2. Otherwise, scan prior `YYYY-MM` months (newest first; if none earlier, any other month newest first)
+           to clone the exact region and numbered estate folder name (e.g. `KE/1 - Choi Fook Estate`).
+        3. If never seen in any month, fall back to `<root>/<YYYY-MM>/<region>/<Estate Name>`.
+    """
+    if root_dir is None or not str(root_dir).strip():
+        return CompletionOutputResolution(target_dir=None, mode=mode, status="none")
+
+    norm_mode = (mode or "flat").strip().lower()
+    if norm_mode != "hierarchy":
+        return CompletionOutputResolution(
+            target_dir=root_dir,
+            relative_path="",
+            mode="flat",
+            status="flat",
+            note="單一資料夾模式",
+        )
+
+    target_ym = (work_date.year, work_date.month)
+    default_month_name = f"{work_date.year:04d}-{work_date.month:02d}"
+
+    # 1. Discover all YYYY-MM folders under root_dir
+    top_dirs = _list_subdirs_cached(root_dir, dir_cache)
+    target_month_dir: Path | None = None
+    other_months: list[tuple[tuple[int, int], Path]] = []
+    for d in top_dirs:
+        m = _MONTH_DIR_RE.match(d.name.strip())
+        if not m:
+            continue
+        ym = (int(m.group(1)), int(m.group(2)))
+        if ym == target_ym:
+            # Prefer exact 'YYYY-MM' over 'YYYY-MM月'
+            if target_month_dir is None or d.name.strip() == default_month_name:
+                target_month_dir = d
+        else:
+            other_months.append((ym, d))
+
+    month_folder = target_month_dir.name if target_month_dir is not None else default_month_name
+
+    # 2. Look inside target month folder first
+    if target_month_dir is not None:
+        hit = _search_estate_in_month_dir(
+            target_month_dir,
+            estate_english=estate_english,
+            estate_chinese=estate_chinese,
+            estate_prefix=estate_prefix,
+            preferred_region=region,
+            dir_cache=dir_cache,
+        )
+        if hit is not None:
+            reg_name, est_dir = hit
+            rel = "/".join(p for p in (month_folder, reg_name, est_dir.name) if p)
+            return CompletionOutputResolution(
+                target_dir=est_dir,
+                relative_path=rel,
+                mode="hierarchy",
+                status="existing",
+                month_folder=month_folder,
+                region_folder=reg_name,
+                estate_folder=est_dir.name,
+                source_month=month_folder,
+                note=f"已定位現有資料夾：{rel}",
+            )
+
+    # 3. Strategy A: Scan prior months (strictly earlier newest-first, then later months newest-first)
+    prior_months = sorted([item for item in other_months if item[0] < target_ym], key=lambda x: x[0], reverse=True)
+    later_months = sorted([item for item in other_months if item[0] > target_ym], key=lambda x: x[0], reverse=True)
+
+    for _ym, prev_month_dir in prior_months + later_months:
+        hit = _search_estate_in_month_dir(
+            prev_month_dir,
+            estate_english=estate_english,
+            estate_chinese=estate_chinese,
+            estate_prefix=estate_prefix,
+            preferred_region=region,
+            dir_cache=dir_cache,
+        )
+        if hit is not None:
+            reg_name, prev_est_dir = hit
+            est_folder_name = prev_est_dir.name
+            target_dir = root_dir / month_folder / reg_name / est_folder_name if reg_name else root_dir / month_folder / est_folder_name
+            rel = "/".join(p for p in (month_folder, reg_name, est_folder_name) if p)
+            status = "clone_from_prev"
+            note = f"將參考 {prev_month_dir.name} 編號自動建立：{rel}"
+            if create_if_missing:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                status = "created_from_prev"
+                note = f"已參考 {prev_month_dir.name} 自動建立資料夾：{rel}"
+                if dir_cache is not None:
+                    dir_cache.pop(str(root_dir), None)
+                    dir_cache.pop(str(root_dir / month_folder), None)
+                    if reg_name:
+                        dir_cache.pop(str(root_dir / month_folder / reg_name), None)
+            return CompletionOutputResolution(
+                target_dir=target_dir,
+                relative_path=rel,
+                mode="hierarchy",
+                status=status,
+                month_folder=month_folder,
+                region_folder=reg_name,
+                estate_folder=est_folder_name,
+                source_month=prev_month_dir.name,
+                note=note,
+            )
+
+    # 4. Fallback: never seen in current or prior months
+    reg_clean = _sanitize_folder_segment(region.strip().upper()) if (region or "").strip() else ""
+    est_clean = _sanitize_folder_segment(estate_english or estate_chinese or estate_prefix)
+    target_dir = root_dir / month_folder / reg_clean / est_clean if reg_clean else root_dir / month_folder / est_clean
+    rel = "/".join(p for p in (month_folder, reg_clean, est_clean) if p)
+    status = "new_fallback"
+    note = f"尚無上月範本，將建立新資料夾：{rel}"
+    if create_if_missing:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        status = "created_fallback"
+        note = f"已建立新資料夾：{rel}"
+        if dir_cache is not None:
+            dir_cache.pop(str(root_dir), None)
+            dir_cache.pop(str(root_dir / month_folder), None)
+            if reg_clean:
+                dir_cache.pop(str(root_dir / month_folder / reg_clean), None)
+    return CompletionOutputResolution(
+        target_dir=target_dir,
+        relative_path=rel,
+        mode="hierarchy",
+        status=status,
+        month_folder=month_folder,
+        region_folder=reg_clean,
+        estate_folder=est_clean,
+        source_month="",
+        note=note,
+    )
+
+

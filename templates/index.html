@@ -51,8 +51,15 @@
           <input type="text" id="cfgPhoto" placeholder="例如：\\diskstation\Photo\Tree Maintenance\GA" />
         </label>
         <label>
-          <span>Form 3 Word 輸出資料夾（單一資料夾模式：自動檢測已編輯／已貼相片並強制保護不覆蓋）</span>
-          <input type="text" id="cfgOutput" placeholder="例如：\\diskstation\Tree\Form 3-Routine Completion Report" />
+          <span>Form 3 Word 輸出資料夾根目錄（自動檢測已編輯／已貼相片並強制保護不覆蓋）</span>
+          <input type="text" id="cfgOutput" placeholder="例如：\\diskstation\GAIA\Housing KS20260025_KE &amp; KWS\Completion Report" />
+        </label>
+        <label>
+          <span>Form 3 輸出資料夾歸檔模式</span>
+          <select id="cfgOutputMode">
+            <option value="flat">單一資料夾模式（全部直接存入上方資料夾）</option>
+            <option value="hierarchy">自動按「月份 / 分區 / 邨名」三層歸檔（策略 A：缺資料夾時自動參考上月編號建立）</option>
+          </select>
         </label>
       </div>
       <div class="actions-row">

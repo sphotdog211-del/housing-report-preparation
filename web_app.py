@@ -38,6 +38,7 @@ from data_sources import (
     load_tram_tree_data_multi,
     lookup_tram_tree,
     normalize_tree_id,
+    resolve_completion_report_dir,
     scan_photo_folder,
     split_paths,
 )
@@ -93,9 +94,12 @@ def _save_routine_housing_card(
     estate_english: str,
     estate_chinese: str,
     estate_prefix: str,
+    estate_region: str = "",
     work_date: date,
     tree_rows: list[dict[str, str]],
     saved_server_path: str,
+    output_mode: str = "flat",
+    output_root: str = "",
     photo_root: str,
     username: str,
 ) -> str:
@@ -124,10 +128,13 @@ def _save_routine_housing_card(
         "estate_en": estate_english.strip(),
         "estate_zh": estate_chinese.strip(),
         "estate_prefix": estate_prefix.strip(),
+        "estate_region": estate_region.strip().upper(),
         "work_date": work_date.isoformat(),
         "source_filename": download_name,
         "draft_docx": "form3_draft.docx",
         "saved_server_path": saved_server_path,
+        "output_mode": output_mode,
+        "output_root": output_root,
         "photo_root": photo_root,
         "trees": [
             {
@@ -229,7 +236,12 @@ def create_app(
         "tram_root": "",
         "photo_root": "",
         "output_dir": "",
+        "output_mode": "flat",
     }
+
+    def _normalize_output_mode(val: str) -> str:
+        v = (val or "").strip().lower()
+        return "hierarchy" if v == "hierarchy" else "flat"
 
     def load_settings() -> dict[str, str]:
         with state_lock:
@@ -240,6 +252,7 @@ def create_app(
                     for k in default_settings:
                         if isinstance(data.get(k), str):
                             merged[k] = data[k].strip()
+                    merged["output_mode"] = _normalize_output_mode(merged.get("output_mode", "flat"))
                     return merged
                 except Exception:
                     pass
@@ -250,6 +263,7 @@ def create_app(
         for k in default_settings:
             if k in new_cfg and isinstance(new_cfg[k], str):
                 merged[k] = new_cfg[k].strip()
+        merged["output_mode"] = _normalize_output_mode(merged.get("output_mode", "flat"))
         with state_lock:
             settings_file.write_text(
                 json.dumps(merged, ensure_ascii=False, indent=2),
@@ -305,7 +319,9 @@ def create_app(
             cfg = load_settings()
             work_date = datetime.strptime(job["date"], "%Y-%m-%d").date()
             tram_roots_raw = cfg["tram_root"]
-            output_dir = Path(cfg["output_dir"]) if (job.get("save_to_server") and cfg["output_dir"]) else None
+            output_root = Path(cfg["output_dir"]) if (job.get("save_to_server") and cfg["output_dir"]) else None
+            output_mode = cfg.get("output_mode", "flat")
+            output_dir_cache: dict[str, list[Path]] = {}
             job_out_dir = jobs_dir / job_id
             job_out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -313,7 +329,9 @@ def create_app(
             total_estates = len(job["estates"])
             for est_idx, est_req in enumerate(job["estates"], 1):
                 estate_eng = est_req["estate_english"].strip()
+                estate_chi = est_req.get("estate_chinese", "").strip()
                 estate_prefix = est_req.get("estate_prefix", "").strip().upper()
+                estate_region = est_req.get("estate_region", "").strip().upper()
                 tree_ids = [normalize_tree_id(t) for t in est_req.get("tree_ids", []) if t.strip()]
                 save_mode = est_req.get("save_mode", "normal")  # "normal" | "new_version"
                 est_tag = f"[{est_idx}/{total_estates}] {estate_eng}"
@@ -331,9 +349,23 @@ def create_app(
                 filename = build_output_filename(estate_eng, work_date)
                 server_dest: Path | None = None
                 overwrite_note = ""
+                out_res = resolve_completion_report_dir(
+                    output_root,
+                    work_date,
+                    estate_english=estate_eng,
+                    estate_chinese=estate_chi,
+                    estate_prefix=estate_prefix,
+                    region=estate_region,
+                    mode=output_mode,
+                    create_if_missing=False,
+                    dir_cache=output_dir_cache,
+                )
+                resolved_out_dir = out_res.target_dir
+                if out_res.region_folder and not estate_region:
+                    estate_region = out_res.region_folder
 
-                if output_dir:
-                    existing = inspect_existing_docx(output_dir, filename)
+                if resolved_out_dir:
+                    existing = inspect_existing_docx(resolved_out_dir, filename)
                     if existing.status == "locked":
                         results.append(
                             {
@@ -346,7 +378,7 @@ def create_app(
                         continue
                     elif existing.status == "edited":
                         if save_mode == "new_version":
-                            server_dest = _next_versioned_path(output_dir, filename)
+                            server_dest = _next_versioned_path(resolved_out_dir, filename)
                             overwrite_note = f"原檔已人工編輯受保護，已另存為 {server_dest.name}"
                         else:
                             results.append(
@@ -360,7 +392,7 @@ def create_app(
                             continue
                     elif existing.status == "draft":
                         if save_mode == "new_version":
-                            server_dest = _next_versioned_path(output_dir, filename)
+                            server_dest = _next_versioned_path(resolved_out_dir, filename)
                             overwrite_note = f"原草稿已保留，另存為 {server_dest.name}"
                         else:
                             results.append(
@@ -373,12 +405,15 @@ def create_app(
                             )
                             continue
                     else:
-                        server_dest = output_dir / filename
+                        server_dest = resolved_out_dir / filename
+                        if out_res.status == "clone_from_prev" and out_res.source_month:
+                            overwrite_note = f"已參考 {out_res.source_month} 自動建立資料夾：{out_res.relative_path}"
+                        elif out_res.status == "new_fallback" and out_res.relative_path:
+                            overwrite_note = f"已自動建立新資料夾：{out_res.relative_path}"
 
                 # Load TRAM tree data & PDF plans across all configured TRAM roots (priority order)
                 t_est0 = time.time()
                 _set_progress(f"{est_tag}：正在讀取 TRAM 樹木資料與圖則清單…")
-                estate_chi = est_req.get("estate_chinese", "").strip()
                 tram_dirs = find_tram_estate_dirs(
                     tram_roots_raw,
                     estate_prefix,
@@ -463,9 +498,12 @@ def create_app(
                             estate_english=estate_eng,
                             estate_chinese=estate_chi,
                             estate_prefix=estate_prefix,
+                            estate_region=estate_region,
                             work_date=work_date,
                             tree_rows=tree_rows,
                             saved_server_path=saved_server_path,
+                            output_mode=output_mode,
+                            output_root=cfg.get("output_dir", ""),
                             photo_root=cfg.get("photo_root", ""),
                             username=job["username"],
                         )
@@ -502,6 +540,7 @@ def create_app(
                         "missing_in_pdf": plan_res.missing_trees,
                         "pdf_diagnostics": diagnostics,
                         "saved_server_path": saved_server_path,
+                        "output_resolution": out_res.to_dict(),
                         "housing_card_key": housing_card_key,
                         "note": overwrite_note,
                     }
@@ -652,6 +691,8 @@ def create_app(
         tram_roots_raw = cfg["tram_root"]
         photo_root = Path(cfg["photo_root"]) if cfg["photo_root"] else None
         output_dir = Path(cfg["output_dir"]) if cfg["output_dir"] else None
+        output_mode = cfg.get("output_mode", "flat")
+        output_dir_cache: dict[str, list[Path]] = {}
         history = load_history()
 
         verify_stats = {
@@ -672,6 +713,7 @@ def create_app(
             est_info = registry.lookup(raw_estate, sample_tid)
             estate_eng = est_info.english_name if est_info else raw_estate
             estate_chi = est_info.chinese_name if est_info else ""
+            estate_region = est_info.region.strip().upper() if (est_info and est_info.region) else ""
             estate_prefix = (
                 est_info.prefix
                 if est_info
@@ -784,7 +826,18 @@ def create_app(
                 )
 
             filename = build_output_filename(estate_eng, target_date)
-            existing = inspect_existing_docx(output_dir, filename)
+            out_res = resolve_completion_report_dir(
+                output_dir,
+                target_date,
+                estate_english=estate_eng,
+                estate_chinese=estate_chi,
+                estate_prefix=estate_prefix,
+                region=estate_region,
+                mode=output_mode,
+                create_if_missing=False,
+                dir_cache=output_dir_cache,
+            )
+            existing = inspect_existing_docx(out_res.target_dir, filename)
             hist_entry = history.get(f"{date_str}|{estate_eng}")
 
             # Default estate checkbox: checked only if has routine trees, not already existing/protected, and no staff_done_mark
@@ -799,8 +852,10 @@ def create_app(
                     "estate_english": estate_eng,
                     "estate_chinese": estate_chi,
                     "estate_prefix": estate_prefix,
+                    "estate_region": out_res.region_folder or estate_region,
                     "raw_estate_name": raw_estate,
                     "output_filename": filename,
+                    "output_resolution": out_res.to_dict(),
                     "routine_count": routine_count,
                     "total_count": len(classified_trees),
                     "default_checked": estate_default_checked,

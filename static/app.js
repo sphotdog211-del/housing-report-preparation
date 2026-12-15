@@ -41,6 +41,9 @@
       $("cfgTram").value = cfg.tram_root || "";
       $("cfgPhoto").value = cfg.photo_root || "";
       $("cfgOutput").value = cfg.output_dir || "";
+      if ($("cfgOutputMode")) {
+        $("cfgOutputMode").value = cfg.output_mode || "flat";
+      }
     }
 
     // Render source pills
@@ -79,9 +82,10 @@
         ? `<span class="pill ok">相片資料夾：已連接</span>`
         : `<span class="pill">相片資料夾：未設定（略過核對）</span>`
     );
+    const modeTag = cfg.output_mode === "hierarchy" ? "（月份/分區/邨名）" : "";
     pills.push(
       src.output_dir_ok
-        ? `<span class="pill ok">輸出資料夾：已連接</span>`
+        ? `<span class="pill ok">輸出資料夾：已連接${modeTag}</span>`
         : `<span class="pill">輸出資料夾：僅瀏覽器下載</span>`
     );
     const hasOcrField = Object.prototype.hasOwnProperty.call(src, "ocr") && src.ocr && typeof src.ocr === "object";
@@ -195,6 +199,19 @@
           </tr>`;
       }).join("");
 
+      const outRes = est.output_resolution || {};
+      let targetPathHtml = "";
+      if (outRes.mode === "hierarchy" && outRes.relative_path) {
+        const displayRel = outRes.relative_path.replace(/\//g, "\\");
+        const statusNote =
+          outRes.status === "clone_from_prev" && outRes.source_month
+            ? `（將參考 ${esc(outRes.source_month)} 編號自動建立）`
+            : outRes.status === "new_fallback"
+              ? `（將自動建立新資料夾）`
+              : "";
+        targetPathHtml = ` ｜ 歸檔資料夾：<code>${esc(displayRel)}</code>${statusNote}`;
+      }
+
       return `
         <div class="estate-card" data-eidx="${eIdx}">
           <div class="estate-header">
@@ -208,7 +225,7 @@
               </div>
               <div class="estate-sub">
                 輸出檔名：<code>${esc(est.output_filename)}</code> ｜
-                Routine：<strong>${est.routine_count}</strong> / 總計 ${est.total_count} 棵
+                Routine：<strong>${est.routine_count}</strong> / 總計 ${est.total_count} 棵${targetPathHtml}
               </div>
             </div>
             <div class="date-group">
@@ -406,6 +423,7 @@
         estate_english: est.estate_english,
         estate_chinese: est.estate_chinese || "",
         estate_prefix: est.estate_prefix,
+        estate_region: est.estate_region || "",
         tree_ids: treeIds,
         save_mode: modeSel ? modeSel.value : "normal",
       });
@@ -714,6 +732,7 @@
           tram_root: $("cfgTram").value,
           photo_root: $("cfgPhoto").value,
           output_dir: $("cfgOutput").value,
+          output_mode: $("cfgOutputMode") ? $("cfgOutputMode").value : "flat",
         }),
       });
       const data = await res.json();
