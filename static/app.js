@@ -380,17 +380,29 @@
         const fillPhotoBtn = r.housing_card_key
           ? `<a class="btn btn-primary" href="/apps/completion-report-module/?mode=housing_routine&housing_card=${encodeURIComponent(r.housing_card_key)}" title="一鍵帶入這份 Routine Form 3 草稿到完工報告模組填相">前往填相 ↗</a>`
           : "";
+        const wtLink = r.work_tracer_order_id
+          ? `<a class="btn btn-outline" href="/apps/work-tracer/?workflow=housing_routine&order_id=${encodeURIComponent(r.work_tracer_order_id)}" title="在 Work Tracer Routine 子頁檢視狀態">Work Tracer ↗</a>`
+          : "";
+        const wtStatusLine = r.work_tracer_order_id
+          ? `<div class="estate-sub" style="color:#047857;">✓ 已自動建立 Work Tracer Routine 檔案（${esc(r.work_tracer_status || "待完成")}${
+              Array.isArray(r.work_tracer_notified) && r.work_tracer_notified.length
+                ? `・已通知：${esc(r.work_tracer_notified.join("、"))}`
+                : ""
+            }）</div>`
+          : "";
         return `
           <div class="job-item ok">
             <div>
               <strong>${esc(r.estate_english)}</strong> → <code>${esc(r.filename)}</code>
               （${r.tree_count} 棵樹・Location Plan ${r.plan_crops} 張）
               ${r.saved_server_path ? `<div class="estate-sub">已存入內網：${esc(r.saved_server_path)}</div>` : ""}
+              ${wtStatusLine}
               ${warns.length ? `<div class="estate-sub" style="color:#92400e;">⚠ ${esc(warns.join(" ｜ "))}</div>` : ""}
               ${diagLine}
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
               ${fillPhotoBtn}
+              ${wtLink}
               <a class="btn btn-outline" href="${dlUrl}">下載 .docx</a>
             </div>
           </div>`;

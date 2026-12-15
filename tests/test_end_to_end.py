@@ -2036,3 +2036,68 @@ def test_hierarchy_output_end_to_end_saves_and_links_housing_card(tmp_path: Path
     assert card["output_root"] == str(comp_root)
 
 
+def test_generate_emits_routine_template_created_work_event(tmp_path: Path):
+    """Generating a Routine Form 3 template emits routine_template_created to Work Tracer and attaches result metadata."""
+    cards_dir = tmp_path / "housing_cards"
+    app = create_app(data_dir=tmp_path / "app_data", portal_secret="", housing_cards_dir=cards_dir)
+    portal = app.extensions["portal_integration"]
+
+    emitted: list[dict] = []
+
+    def _fake_report_work_event(payload, **kwargs):
+        emitted.append({"payload": payload, "kwargs": kwargs})
+        return {
+            "ok": True,
+            "created": True,
+            "notified_users": ["alice", "bob"],
+            "order": {"id": 77, "status": "routine_pending", "status_label": "待完成"},
+        }
+
+    portal.report_work_event = _fake_report_work_event
+    client = app.test_client()
+
+    r_gen = client.post(
+        "/api/generate",
+        json={
+            "date": "2026-12-15",
+            "save_to_server": False,
+            "estates": [
+                {
+                    "estate_english": "Cheung Sha Wan Estate",
+                    "estate_chinese": "長沙灣邨",
+                    "estate_prefix": "CSWE",
+                    "estate_region": "KWS",
+                    "tree_ids": ["CSWE-T001", "CSWE-T002"],
+                    "save_mode": "normal",
+                }
+            ],
+        },
+    )
+    assert r_gen.status_code == 200
+    job_id = r_gen.get_json()["job_id"]
+    jr = {}
+    for _ in range(50):
+        jr = client.get(f"/api/jobs/{job_id}").get_json()
+        if jr["status"] in ("done", "error"):
+            break
+        time.sleep(0.1)
+    assert jr["status"] == "done", jr
+    res0 = jr["results"][0]
+    assert res0["status"] == "success"
+    assert res0["work_tracer_order_id"] == 77
+    assert res0["work_tracer_status"] == "待完成"
+    assert res0["work_tracer_notified"] == ["alice", "bob"]
+
+    assert len(emitted) == 1
+    ev = emitted[0]["payload"]
+    assert ev["event_type"] == "routine_template_created"
+    assert ev["workflow_type"] == "housing_routine"
+    assert ev["card_key"] == res0["housing_card_key"]
+    assert ev["estate_en"] == "Cheung Sha Wan Estate"
+    assert ev["estate_zh"] == "長沙灣邨"
+    assert ev["estate_prefix"] == "CSWE"
+    assert ev["work_date"] == "2026-12-15"
+    assert [t["tree_id"] for t in ev["trees"]] == ["CSWE-T001", "CSWE-T002"]
+    assert emitted[0]["kwargs"].get("async_send") is False
+
+

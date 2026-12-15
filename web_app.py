@@ -58,7 +58,7 @@ from referral_verifier import (
 APP_DIR = Path(__file__).resolve().parent
 APP_ID = "housing-report-preparation"
 APP_NAME = "Form 3 Routine Report"
-APP_VERSION = "v2.5"
+APP_VERSION = "v2.6"
 DEFAULT_PORT = 8768
 DEFAULT_TEMPLATE_PATH = APP_DIR / "templates_docx" / "TSC_Form_03_Blank_Template.docx"
 
@@ -510,6 +510,50 @@ def create_app(
                     except Exception as card_exc:
                         print(f"[generate] routine housing card save skipped: {card_exc}", flush=True)
 
+                # Emit routine_template_created to Work Tracer (creates/updates Routine Form 3 sub-page record as 待完成 & notifies responsible colleagues)
+                work_tracer_order_id = None
+                work_tracer_status = ""
+                work_tracer_notified: list[str] = []
+                try:
+                    est_slug = re.sub(r"[^A-Z0-9]+", "", (estate_prefix or estate_eng).strip().upper())[:18] or "ESTATE"
+                    event_card_key = housing_card_key or f"ROUTINE_{work_date.strftime('%Y%m%d')}_{est_slug}"
+                    wt_res = portal.report_work_event(
+                        {
+                            "event_type": "routine_template_created",
+                            "workflow_type": "housing_routine",
+                            "card_key": event_card_key,
+                            "order_no": event_card_key,
+                            "display_order_no": f"Routine {work_date.strftime('%Y-%m-%d')} {estate_prefix or estate_eng}".strip(),
+                            "estate_en": estate_eng,
+                            "estate_zh": estate_chi,
+                            "estate_prefix": estate_prefix,
+                            "estate_region": estate_region,
+                            "work_date": work_date.isoformat(),
+                            "template_filename": download_name,
+                            "saved_server_path": saved_server_path,
+                            "photo_root": cfg.get("photo_root", ""),
+                            "trees": [
+                                {
+                                    "tree_id": str(t.get("tree_id") or "").strip(),
+                                    "species": str(t.get("species") or "").strip(),
+                                    "work_label": "Routine Tree Maintenance",
+                                }
+                                for t in tree_rows
+                                if str(t.get("tree_id") or "").strip()
+                            ],
+                        },
+                        async_send=False,
+                        username=job["username"],
+                        client_ip=job.get("client_ip", ""),
+                    )
+                    if isinstance(wt_res, dict) and wt_res.get("ok"):
+                        wt_order = wt_res.get("order") or {}
+                        work_tracer_order_id = wt_order.get("id")
+                        work_tracer_status = str(wt_order.get("status_label") or "待完成")
+                        work_tracer_notified = list(wt_res.get("notified_users") or [])
+                except Exception as wt_exc:
+                    print(f"[generate] routine work-tracer sync skipped: {wt_exc}", flush=True)
+
                 t_est_s = round(time.time() - t_est0, 2)
                 print(
                     f"[generate] {estate_eng} trees={len(tree_rows)} crops={len(plan_res.crops)} "
@@ -542,6 +586,9 @@ def create_app(
                         "saved_server_path": saved_server_path,
                         "output_resolution": out_res.to_dict(),
                         "housing_card_key": housing_card_key,
+                        "work_tracer_order_id": work_tracer_order_id,
+                        "work_tracer_status": work_tracer_status,
+                        "work_tracer_notified": work_tracer_notified,
                         "note": overwrite_note,
                     }
                 )
