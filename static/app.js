@@ -764,5 +764,25 @@
   $("btnInspect").addEventListener("click", doInspect);
   $("btnGenerate").addEventListener("click", doGenerate);
 
-  loadStatus();
+  (async () => {
+    const params = new URLSearchParams(window.location.search);
+    const deepDate = (params.get("date") || "").trim();
+    const deepEstate = (params.get("estate") || "").trim().toLowerCase();
+    await loadStatus();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(deepDate) && $("workDate")) {
+      $("workDate").value = deepDate;
+      await doInspect();
+      if (deepEstate && $("estatesContainer")) {
+        const cards = $("estatesContainer").querySelectorAll(".estate-card, .card");
+        for (const card of cards) {
+          if ((card.textContent || "").toLowerCase().includes(deepEstate)) {
+            card.scrollIntoView({ behavior: "smooth", block: "center" });
+            card.style.outline = "2px solid #7c3aed";
+            card.style.outlineOffset = "2px";
+            break;
+          }
+        }
+      }
+    }
+  })();
 })();
