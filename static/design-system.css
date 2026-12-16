@@ -1,0 +1,914 @@
+/* ==========================================================================
+   Intranet Design System v1.0 — Style A (Linear Precision Minimal + Pixel Tree)
+   Shared verbatim across intranet-portal, Housing-Report, and uu-report-agent.
+   ========================================================================== */
+
+:root {
+  --ds-bg: #f8f9fa;
+  --ds-surface: #ffffff;
+  --ds-surface-2: #f4f4f5;
+  --ds-surface-hover: #f0f1f3;
+  --ds-header: rgba(255, 255, 255, 0.82);
+
+  --ds-border: rgba(24, 24, 27, 0.09);
+  --ds-border-strong: rgba(24, 24, 27, 0.16);
+  --ds-border-focus: #059669;
+
+  --ds-ink: #09090b;
+  --ds-ink-2: #3f3f46;
+  --ds-muted: #71717a;
+
+  /* Primary CTA: Crisp high-contrast Linear ink */
+  --ds-accent: #18181b;
+  --ds-accent-hover: #27272a;
+  --ds-accent-fg: #ffffff;
+  --ds-accent-soft: #f4f4f5;
+
+  /* Signature Arboriculture Emerald accent (Brand / Live Pulse / Pixel Tree) */
+  --ds-brand: #059669;
+  --ds-brand-hover: #047857;
+  --ds-brand-soft: #ecfdf5;
+  --ds-brand-border: #a7f3d0;
+  --ds-brand-ring: rgba(5, 150, 105, 0.16);
+
+  /* Semantic Status & Work-Order Colors */
+  --ds-green: #15803d;
+  --ds-green-bg: #ecfdf5;
+  --ds-green-border: #bbf7d0;
+  --ds-blue: #2563eb;
+  --ds-blue-bg: #eff6ff;
+  --ds-blue-border: #bfdbfe;
+  --ds-red: #dc2626;
+  --ds-red-bg: #fef2f2;
+  --ds-red-border: #fecaca;
+  --ds-amber: #b45309;
+  --ds-amber-bg: #fffbeb;
+  --ds-amber-border: #fde68a;
+  --ds-gray-bg: #f4f4f5;
+  --ds-gray-ink: #52525b;
+
+  /* Radii & Elevations */
+  --ds-radius-lg: 12px;
+  --ds-radius-md: 8px;
+  --ds-radius-sm: 6px;
+  --ds-radius-pill: 999px;
+
+  --ds-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --ds-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 0 0 1px rgba(24, 24, 27, 0.02);
+  --ds-shadow-float: 0 14px 32px -6px rgba(9, 9, 11, 0.12), 0 0 0 1px rgba(24, 24, 27, 0.06);
+
+  /* Typography */
+  --ds-font-sans: "Inter", "Segoe UI Variable", "PingFang HK", "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", system-ui, -apple-system, sans-serif;
+  --ds-font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+html[data-theme="dark"] {
+  --ds-bg: #09090b;
+  --ds-surface: #111114;
+  --ds-surface-2: #18181b;
+  --ds-surface-hover: #222227;
+  --ds-header: rgba(9, 9, 11, 0.82);
+
+  --ds-border: rgba(255, 255, 255, 0.09);
+  --ds-border-strong: rgba(255, 255, 255, 0.17);
+  --ds-border-focus: #34d399;
+
+  --ds-ink: #fafafa;
+  --ds-ink-2: #d4d4d8;
+  --ds-muted: #a1a1aa;
+
+  --ds-accent: #fafafa;
+  --ds-accent-hover: #e4e4e7;
+  --ds-accent-fg: #09090b;
+  --ds-accent-soft: rgba(255, 255, 255, 0.08);
+
+  --ds-brand: #34d399;
+  --ds-brand-hover: #6ee7b7;
+  --ds-brand-soft: rgba(16, 185, 129, 0.14);
+  --ds-brand-border: rgba(52, 211, 153, 0.30);
+  --ds-brand-ring: rgba(52, 211, 153, 0.20);
+
+  --ds-green: #4ade80;
+  --ds-green-bg: rgba(34, 197, 94, 0.14);
+  --ds-green-border: rgba(74, 222, 128, 0.28);
+  --ds-blue: #60a5fa;
+  --ds-blue-bg: rgba(59, 130, 246, 0.16);
+  --ds-blue-border: rgba(96, 165, 250, 0.30);
+  --ds-red: #f87171;
+  --ds-red-bg: rgba(239, 68, 68, 0.16);
+  --ds-red-border: rgba(248, 113, 113, 0.30);
+  --ds-amber: #fbbf24;
+  --ds-amber-bg: rgba(245, 158, 11, 0.16);
+  --ds-amber-border: rgba(251, 191, 36, 0.30);
+  --ds-gray-bg: rgba(255, 255, 255, 0.07);
+  --ds-gray-ink: #a1a1aa;
+
+  --ds-shadow-xs: 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+  --ds-shadow-card: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 2px 10px rgba(0, 0, 0, 0.35);
+  --ds-shadow-float: 0 20px 48px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.10);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--ds-bg);
+  color: var(--ds-ink);
+  font-family: var(--ds-font-sans);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  transition: background-color 0.18s ease, color 0.18s ease;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.tabular,
+table td,
+table th,
+.mono,
+.endpoint {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Unified Frosted-Glass Top Navigation Bar ───────────────────────────── */
+
+.ds-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: var(--ds-header);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--ds-border);
+}
+
+.ds-topbar-inner {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 10px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ds-topbar-left,
+.ds-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+/* Pixel Tree Brand Tile */
+.ds-brand-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--ds-brand-soft);
+  border: 1px solid var(--ds-brand-border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  text-decoration: none;
+  transition: transform 0.15s ease, border-color 0.15s ease;
+}
+
+.ds-brand-mark:hover {
+  transform: translateY(-1px);
+  border-color: var(--ds-brand);
+}
+
+.ds-brand-mark.is-lg {
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+}
+
+/* App Switcher Breadcrumb */
+.ds-switcher {
+  position: relative;
+}
+
+.ds-switcher-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: var(--ds-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ds-ink);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.ds-switcher-btn:hover,
+.ds-switcher-btn[aria-expanded="true"] {
+  background: var(--ds-surface-2);
+  border-color: var(--ds-border);
+}
+
+.ds-switcher-root {
+  color: var(--ds-muted);
+  font-weight: 500;
+}
+
+.ds-switcher-sep {
+  color: var(--ds-border-strong);
+  font-weight: 400;
+}
+
+.ds-switcher-caret {
+  width: 14px;
+  height: 14px;
+  color: var(--ds-muted);
+}
+
+.ds-switcher-menu {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 6px);
+  min-width: 248px;
+  padding: 6px;
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-border-strong);
+  border-radius: var(--ds-radius-md);
+  box-shadow: var(--ds-shadow-float);
+  z-index: 60;
+  animation: dsFadeSlide 0.14s ease-out;
+}
+
+.ds-switcher-menu[hidden] {
+  display: none !important;
+}
+
+.ds-switcher-heading {
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ds-muted);
+}
+
+.ds-switcher-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 9px;
+  border-radius: var(--ds-radius-sm);
+  color: var(--ds-ink);
+  text-decoration: none;
+  font-size: 13px;
+  font-weight: 600;
+  transition: background-color 0.12s ease;
+}
+
+.ds-switcher-item:hover {
+  background: var(--ds-surface-2);
+}
+
+.ds-switcher-item.is-current {
+  background: var(--ds-brand-soft);
+  color: var(--ds-brand);
+}
+
+.ds-switcher-item-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ds-switcher-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ds-brand);
+  flex-shrink: 0;
+}
+
+.ds-switcher-meta {
+  font-family: var(--ds-font-mono);
+  font-size: 11.5px;
+  color: var(--ds-muted);
+}
+
+/* Command Trigger & Theme Toggle */
+.ds-cmd-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: var(--ds-radius-sm);
+  border: 1px solid var(--ds-border-strong);
+  background: var(--ds-surface);
+  color: var(--ds-muted);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+
+.ds-cmd-trigger:hover {
+  border-color: var(--ds-ink-2);
+  color: var(--ds-ink);
+  background: var(--ds-surface-2);
+}
+
+.ds-cmd-trigger svg {
+  width: 14px;
+  height: 14px;
+}
+
+.ds-kbd {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--ds-surface-2);
+  border: 1px solid var(--ds-border-strong);
+  color: var(--ds-muted);
+  font-family: var(--ds-font-mono);
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+.ds-theme-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: var(--ds-radius-sm);
+  border: 1px solid var(--ds-border-strong);
+  background: var(--ds-surface);
+  color: var(--ds-ink-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.ds-theme-btn:hover {
+  background: var(--ds-surface-2);
+  color: var(--ds-ink);
+  border-color: var(--ds-ink-2);
+}
+
+.ds-theme-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* Live Status Dot Pulse */
+.ds-pulse {
+  animation: dsSoftPulse 2.1s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+@keyframes dsSoftPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.9); }
+}
+
+@keyframes dsFadeSlide {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* ── Signature Pixel Tree Mascot & Progress Loader ──────────────────────── */
+
+.ds-pixel-hop {
+  animation: dsPixelHop 0.72s steps(2, end) infinite;
+  transform-origin: center bottom;
+}
+
+.ds-pixel-leaf {
+  animation: dsLeafFloat 1.25s steps(3, end) infinite;
+}
+
+@keyframes dsPixelHop {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-3px); }
+}
+
+@keyframes dsLeafFloat {
+  0% { transform: translate(0, 0); opacity: 1; }
+  50% { transform: translate(2px, -2px); opacity: 0.78; }
+  100% { transform: translate(0, 0); opacity: 1; }
+}
+
+.ds-pixel-loader {
+  width: 100%;
+  max-width: 480px;
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-border-strong);
+  border-radius: var(--ds-radius-lg);
+  padding: 16px 18px;
+  box-shadow: var(--ds-shadow-card);
+  text-align: left;
+}
+
+.ds-pixel-stage {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.ds-pixel-mascot-box {
+  width: 52px;
+  height: 52px;
+  border-radius: 11px;
+  background: var(--ds-brand-soft);
+  border: 1px solid var(--ds-brand-border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ds-pixel-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.ds-pixel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.ds-pixel-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ds-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ds-pixel-pct {
+  font-family: var(--ds-font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ds-brand);
+  flex-shrink: 0;
+}
+
+.ds-pixel-bar {
+  display: grid;
+  grid-template-columns: repeat(12, 1fr);
+  gap: 3px;
+  padding: 3px;
+  border-radius: 6px;
+  background: var(--ds-surface-2);
+  border: 1px solid var(--ds-border);
+}
+
+.ds-pixel-cell {
+  height: 9px;
+  border-radius: 2px;
+  background: var(--ds-border);
+  transition: background-color 0.16s ease;
+}
+
+.ds-pixel-cell.is-on {
+  background: var(--ds-brand);
+}
+
+.ds-pixel-cell.is-head {
+  background: #4ade80;
+  animation: dsPixelBlink 0.55s steps(2, end) infinite;
+}
+
+@keyframes dsPixelBlink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+.ds-pixel-sub {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--ds-muted);
+  line-height: 1.45;
+}
+
+/* ── Command Palette (⌘K / Ctrl+K) ──────────────────────────────────────── */
+
+.ds-cmd-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(9, 9, 11, 0.44);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 12vh 16px 24px;
+}
+
+.ds-cmd-backdrop[hidden] {
+  display: none !important;
+}
+
+.ds-cmd-dialog {
+  width: 100%;
+  max-width: 500px;
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-border-strong);
+  border-radius: var(--ds-radius-lg);
+  box-shadow: var(--ds-shadow-float);
+  overflow: hidden;
+  animation: dsFadeSlide 0.14s ease-out;
+}
+
+.ds-cmd-input-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--ds-border);
+}
+
+.ds-cmd-input-row svg {
+  width: 16px;
+  height: 16px;
+  color: var(--ds-muted);
+  flex-shrink: 0;
+}
+
+.ds-cmd-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--ds-ink);
+  font-family: inherit;
+  font-size: 14px;
+}
+
+.ds-cmd-list {
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 6px;
+}
+
+.ds-cmd-section {
+  padding: 6px 8px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ds-muted);
+}
+
+.ds-cmd-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: var(--ds-radius-sm);
+  background: transparent;
+  color: var(--ds-ink);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.ds-cmd-item:hover,
+.ds-cmd-item.is-selected {
+  background: var(--ds-surface-2);
+}
+
+.ds-cmd-item-sub {
+  font-family: var(--ds-font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ds-muted);
+}
+
+.ds-cmd-empty {
+  padding: 20px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--ds-muted);
+}
+
+/* ── Floating Toast Notifications ───────────────────────────────────────── */
+
+.ds-toast-container {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.ds-toast {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  max-width: 380px;
+  padding: 10px 14px;
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-surface);
+  color: var(--ds-ink);
+  border: 1px solid var(--ds-border-strong);
+  box-shadow: var(--ds-shadow-float);
+  font-size: 13px;
+  font-weight: 600;
+  animation: dsFadeSlide 0.16s ease-out;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.ds-toast-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ds-brand);
+  flex-shrink: 0;
+}
+
+.ds-toast.is-error .ds-toast-dot {
+  background: var(--ds-red);
+}
+
+.ds-toast.is-warn .ds-toast-dot {
+  background: var(--ds-amber);
+}
+
+.ds-toast.is-leaving {
+  opacity: 0;
+  transform: translateY(4px);
+}
+
+@media (max-width: 640px) {
+  .ds-topbar-inner {
+    padding: 8px 14px;
+  }
+  .ds-switcher-root,
+  .ds-switcher-sep,
+  .ds-cmd-label {
+    display: none;
+  }
+}
+
+/* ── Global Notification Bell (Work Tracer Handoff Alerts) ──────────────── */
+
+.ds-notif-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.ds-notif-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--ds-radius-sm);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-surface);
+  color: var(--ds-ink);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.ds-notif-btn:hover {
+  background: var(--ds-surface-2);
+  border-color: var(--ds-border-strong);
+}
+
+.ds-notif-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--ds-red, #dc2626);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 17px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.ds-notif-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: min(360px, 90vw);
+  max-height: 440px;
+  display: flex;
+  flex-direction: column;
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-border-strong);
+  border-radius: var(--ds-radius-md);
+  box-shadow: var(--ds-shadow-lg, 0 12px 32px rgba(15, 23, 42, 0.16));
+  z-index: 95;
+  overflow: hidden;
+}
+
+.ds-notif-menu[hidden] {
+  display: none;
+}
+
+.ds-notif-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--ds-border);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.ds-notif-readall {
+  border: 0;
+  background: transparent;
+  color: var(--ds-brand);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ds-notif-list {
+  overflow-y: auto;
+  max-height: 380px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ds-notif-item {
+  padding: 9px 10px;
+  border-radius: var(--ds-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.ds-notif-item.is-unread {
+  background: var(--ds-surface-2);
+  border-color: var(--ds-border);
+}
+
+.ds-notif-item:hover {
+  background: var(--ds-surface-2);
+}
+
+.ds-notif-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ds-ink);
+  margin-bottom: 2px;
+}
+
+.ds-notif-body {
+  font-size: 12px;
+  color: var(--ds-muted);
+  line-height: 1.4;
+}
+
+.ds-notif-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--ds-muted);
+}
+
+.ds-notif-copy {
+  border: 1px solid var(--ds-border-strong);
+  border-radius: 6px;
+  background: var(--ds-surface);
+  color: var(--ds-ink);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+
+.ds-notif-empty {
+  padding: 22px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--ds-muted);
+}
+
+/* ── Live Spotlight Tutorial Trigger (Topbar) ─────────────────────────────── */
+
+.ds-tour-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--ds-radius-sm);
+  border: 1px solid var(--ds-brand-border);
+  background: var(--ds-brand-soft);
+  color: var(--ds-brand);
+  font-family: var(--ds-font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.ds-tour-btn:hover {
+  background: var(--ds-brand);
+  border-color: var(--ds-brand);
+  color: #ffffff;
+}
+
+@media (max-width: 720px) {
+  .ds-tour-btn-text,
+  .ds-issue-btn-text {
+    display: none;
+  }
+}
+
+/* ── Global Issue Feedback Trigger (Topbar) ───────────────────────────────── */
+
+.ds-issue-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--ds-radius-sm);
+  border: 1px solid rgba(217, 119, 6, 0.34);
+  background: rgba(254, 243, 199, 0.55);
+  color: #b45309;
+  font-family: var(--ds-font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.ds-issue-btn:hover {
+  background: #d97706;
+  border-color: #d97706;
+  color: #ffffff;
+}
+
+[data-theme="dark"] .ds-issue-btn {
+  border-color: rgba(251, 191, 36, 0.32);
+  background: rgba(217, 119, 6, 0.16);
+  color: #fbbf24;
+}
+
+[data-theme="dark"] .ds-issue-btn:hover {
+  background: #d97706;
+  border-color: #d97706;
+  color: #ffffff;
+}
+
+
