@@ -229,6 +229,14 @@ def create_app(
     )
     app.extensions["portal_integration"] = portal
 
+    @app.before_request
+    def _reject_non_object_json_body():
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.is_json:
+            raw = request.get_json(silent=True)
+            if raw is not None and not isinstance(raw, dict):
+                return jsonify({"ok": False, "error": "請求內容必須為 JSON 物件。"}), 400
+        return None
+
     default_settings = {
         "referral_path": "",
         "referral_case_roots": "",
@@ -259,6 +267,8 @@ def create_app(
             return dict(default_settings)
 
     def save_settings(new_cfg: dict[str, str]) -> dict[str, str]:
+        if not isinstance(new_cfg, dict):
+            raise ValueError("設定內容必須為 JSON 物件。")
         merged = load_settings()
         for k in default_settings:
             if k in new_cfg and isinstance(new_cfg[k], str):

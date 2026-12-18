@@ -2101,3 +2101,21 @@ def test_generate_emits_routine_template_created_work_event(tmp_path: Path):
     assert emitted[0]["kwargs"].get("async_send") is False
 
 
+def test_settings_non_object_json_body_returns_400(tmp_path):
+    import web_app
+
+    secret = "test-secret-housing-settings"
+    app = web_app.create_app(data_dir=tmp_path, portal_secret=secret)
+    client = app.test_client()
+    hdrs = {
+        "X-Portal-Secret": secret,
+        "X-Portal-User": "boss",
+        "X-Portal-Role": "admin",
+        "X-Portal-Host": "localhost",
+        "Origin": "http://localhost",
+        "X-Requested-With": "fetch",
+    }
+    for bad_body in ("attendance_path", ["output_dir"]):
+        res = client.post("/api/settings", headers=hdrs, json=bad_body)
+        assert res.status_code == 400
+        assert res.get_json()["ok"] is False
